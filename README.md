@@ -16,7 +16,7 @@ Five stages. Each one works on its own and builds on the previous one.
 |---|---|---|---|
 | <img src="docs/media/stage1_demo_scene.png" width="160" alt="G1 in front of the demo table"> | **1. Teleop** | The simulated G1 follows your arms through a Quest 3. Walk with the left stick, twist the waist with the right stick. | [01_teleop](01_teleop/README.md) |
 | <img src="docs/media/stage2_wrist_views.png" width="160" alt="Head and two wrist camera images"> | **2. Wrist cameras** | Gloved hands, two RealSense D405 wrist cameras on MOBILAB brackets, and the wrist views inside the headset (not yet checked on a physical Quest 3). | [02_wrist_cameras](02_wrist_cameras/README.md) |
-| <img src="docs/media/stage3_lab_overview.png" width="160" alt="The lab desk scene in simulation"> | **3. Real2sim** | A copy of our real desk task, calibrated against real recordings. A method to build your own. | [03_real2sim](03_real2sim/README.md) |
+| <img src="docs/media/stage3_lab_overview.png" width="160" alt="The lab desk scene in simulation"> | **3. Real2sim** | A copy of our real desk task, calibrated against real recordings. A method to build your own. The Gaussian splat of our lab is not public: bring your own ([how](03_real2sim/README.md#bring-your-own-gaussian-splat)). | [03_real2sim](03_real2sim/README.md) |
 | <img src="docs/media/stage4_scripted_episode.gif" width="160" alt="A scripted episode being recorded"> | **4. Recording** | LeRobot v3.0 datasets from VR teleop, from a scripted policy, or from a remote VLA. Tools to clean, convert and upload them. | [04_recording](04_recording/README.md) |
 | <img src="docs/media/stage4_real_vs_sim_episode.gif" width="160" alt="A real episode next to a sim episode"> | **5. Training** | Real + sim data merged, scripts to train ACT (CPU smoke-tested only) and to run it in sim, and a checklist for the real robot. | [05_training](05_training/README.md) |
 
@@ -104,7 +104,8 @@ g1-mujoco-real2sim/
 ├── scripts/            run_sim.sh, run_teleop.sh, run_vla.sh, run_mcp.sh, env.sh, pykill.sh, quest_link.py
 ├── 01_teleop/          g1sim/g1_xr_sim.py (the simulator), demo scene, DDS smoke test
 ├── 02_wrist_cameras/   wrist_cameras.py (add-on), teleop_views.py (wrist views in the headset), assets
-├── 03_real2sim/        lab_scene.py (add-on), scene_lab.xml, scene_room.xml, assets/lab, calib, tools
+├── 03_real2sim/        lab_scene.py (add-on), scene_lab.xml, scene_room.xml, assets/lab, calib, splat, tools
+├── lab_assets/         (not in git) your Gaussian splat; ours: scripts/get_lab_assets.sh (private)
 ├── 04_recording/       g1lab/ (recorder, writer, scripted policy, VLA client, MCP server),
 │                       g1lab/check_dataset.py (dataset overview),
 │                       unitree_bridge/ (Unitree's cleanup + converter tools), hf/ (upload + cards)

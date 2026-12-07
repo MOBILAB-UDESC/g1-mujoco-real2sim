@@ -25,7 +25,8 @@ python -m pytest 04_recording 05_training -q
 
 | Also check | How |
 |---|---|
-| Data is not in git | `datasets/`, `outputs/`, `third_party/`, `03_real2sim/calib/real_refs/` are in [.gitignore](../.gitignore) |
+| Data is not in git | `datasets/`, `outputs/`, `third_party/`, `03_real2sim/calib/real_refs*/`, `lab_assets/` and `*.ply` are in [.gitignore](../.gitignore) |
+| The lab scan stays private | The Gaussian splat and everything rendered from it (viewer room, panoramas, pictures with the splat) live in the private repo `MOBILAB-UDESC/g1-mujoco-real2sim-lab-assets` (`scripts/get_lab_assets.sh`), never here |
 | Media files exist | Every file referenced in the READMEs is in `docs/media/` (list: [media/TODO.md](media/TODO.md)) |
 | `<LAB_HF_ORG>` is replaced | Section 2 |
 | The open decisions are settled | Section 6 |

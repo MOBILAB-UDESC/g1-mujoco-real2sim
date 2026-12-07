@@ -16,4 +16,4 @@ conda activate "${1:-${G1_ENV:-g1sim}}"
 # to a few fps. Training scripts raise this again.
 export OMP_NUM_THREADS="${OMP_NUM_THREADS:-1}" OPENBLAS_NUM_THREADS="${OPENBLAS_NUM_THREADS:-1}" MKL_NUM_THREADS="${MKL_NUM_THREADS:-1}"
 export G1_THIRD_PARTY="${G1_THIRD_PARTY:-$REPO/third_party}"
-export PYTHONPATH="$REPO/01_teleop/g1sim:$REPO/02_wrist_cameras:$REPO/03_real2sim:$REPO/03_real2sim/tools:$REPO/04_recording:$REPO/05_training"
+export PYTHONPATH="$REPO/scripts/net:$REPO/01_teleop/g1sim:$REPO/02_wrist_cameras:$REPO/03_real2sim:$REPO/03_real2sim/tools:$REPO/04_recording:$REPO/05_training"

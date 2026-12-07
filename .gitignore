@@ -3,7 +3,10 @@ third_party/
 # data: recorded / downloaded datasets, calibration frame cache, training outputs
 datasets
 outputs/
-03_real2sim/calib/real_refs
+03_real2sim/calib/real_refs*
+# the lab capture (Gaussian splat + what is made from it): private repo, scripts/get_lab_assets.sh
+lab_assets/
+*.ply
 *.mp4
 !docs/media/*.mp4
 # python / editors
@@ -12,3 +15,4 @@ __pycache__/
 .pytest_cache/
 .vscode/
 *.egg-info/
+logs/

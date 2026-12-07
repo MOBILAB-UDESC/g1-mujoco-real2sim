@@ -122,10 +122,18 @@ def parse_args(argv=None):
     p.add_argument("--no-camera", action="store_true", help="disable the head camera image server")
     p.add_argument("--no-camera-window", action="store_true",
                    help="with the viewer: do not open the second window that shows what the robot's cameras see")
+    p.add_argument("--no-splat-window", action="store_true",
+                   help="with the viewer and --scene lab: do not open the window that shows the viewer's view with the "
+                        "Gaussian-splat lab around the robot")
+    p.add_argument("--splat-window-fps", type=float, default=8.0, help="refresh rate of that window")
     p.add_argument("--walk-scale", type=float, default=1.0,
                    help="multiplier on joystick walk speed (xr_teleoperate caps it at 0.3 m/s)")
     p.add_argument("--turn-scale", type=float, default=2.0,
                    help="multiplier on joystick turn rate (xr_teleoperate caps it at 0.3 rad/s)")
+    p.add_argument("--motion-waist", choices=["follow", "hold"], default="follow",
+                   help="emulated motion controller: 'follow' lets a waist target on rt/arm_sdk turn the waist; "
+                        "'hold' ignores it (only the joystick turns the waist), which is what the real G1 did with "
+                        "xr_teleoperate's rt/arm_sdk layout - use it to see how a runner behaves in that case")
     p.add_argument("--cam-pos", type=float, nargs=3, default=[0.0576, 0.0, 0.43],
                    help="stereo rig centre in torso_link frame [m] (default: D435 head mount)")
     p.add_argument("--cam-pitch", type=float, default=40.0, help="downward camera pitch [deg]")
@@ -224,8 +232,9 @@ def build_model(args):
     # (MjSpec's default data is not "compute from qpos0" like the XML default).
     weld.data[:11] = [0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1]
 
-    spec.visual.global_.offwidth = max(spec.visual.global_.offwidth, args.img_w)
-    spec.visual.global_.offheight = max(spec.visual.global_.offheight, args.img_h)
+    sizes = list(getattr(args, "camera_sizes", {}).values()) + [(args.img_w, args.img_h)]
+    spec.visual.global_.offwidth = max(spec.visual.global_.offwidth, *(w for w, _ in sizes))
+    spec.visual.global_.offheight = max(spec.visual.global_.offheight, *(h for _, h in sizes))
     return spec.compile(), cameras
 
 
@@ -244,7 +253,91 @@ def yaw_of(quat):
 CAMERA_PORTS = {"head_camera": (55555, 60001), "left_wrist_camera": (55556, 60002), "right_wrist_camera": (55557, 60003)}
 
 
-class CameraServer:
+class CameraRenderer:
+    """Renders the model's cameras like the image server publishes them: per-camera image size, the add-ons'
+    composers (splat background) and camera effects (gain, blur, noise), and optionally the JPEG round trip
+    the streams go through. Used by CameraServer and by the frame-exact offline recorder."""
+
+    def __init__(self, model, args):
+        self.args = args
+        self.effects = [a.camera_effects for a in getattr(args, "addons", []) if hasattr(a, "camera_effects")]
+        # Add-ons that change a rendered view on the GL thread (lab_scene: the splat background).
+        self.composers = [a.compose_view for a in getattr(args, "addons", []) if hasattr(a, "compose_view")]
+        # One renderer per image size: add-ons may give each camera its own (lab_scene --camera-profile).
+        self.sizes = getattr(args, "camera_sizes", {})
+        self.renderers = {}
+        self.model = model
+        self.encode_params = [cv2.IMWRITE_JPEG_QUALITY, getattr(args, "jpeg_quality", 85)]
+        # geom groups the robot's cameras draw (an add-on may add some, e.g. lab_scene's room in group 3)
+        self.camera_groups = (0, 1, 2)
+        for a in getattr(args, "addons", []):
+            self.camera_groups = tuple(getattr(a, "CAMERA_GEOM_GROUPS", self.camera_groups))
+
+    def size(self, name):
+        """(W, H) of a MuJoCo camera's image."""
+        return tuple(self.sizes.get(name, (self.args.img_w, self.args.img_h)))
+
+    def renderer(self, name):
+        return self.renderer_of(self.size(name))
+
+    def render_camera(self, data, lock, cam_id, name, shadows):
+        """One camera's RGB image (before the camera effects), with the add-ons' composers applied."""
+        renderer = self.renderer(name)
+        opt = mujoco.MjvOption()
+        opt.geomgroup[:] = 0
+        opt.geomgroup[list(self.camera_groups)] = 1
+        if name == "cam_overview":     # third-person view: also the robot's head and legs (hidden from its cameras)
+            opt.geomgroup[5] = 1
+        with lock:
+            renderer.update_scene(data, camera=cam_id, scene_option=opt)
+            pose = data.cam_xpos[cam_id].copy(), data.cam_xmat[cam_id].copy()
+        renderer.scene.flags[mujoco.mjtRndFlag.mjRND_SHADOW] = shadows
+        rgb = renderer.render().copy()
+        for compose in self.composers:
+            rgb = compose(renderer, rgb, name, pose[0], pose[1], float(self.model.cam_fovy[cam_id]))
+        return rgb
+
+    def render_free(self, data, lock, mjv_cam, size=(960, 540), name="cam_view"):
+        """The scene from a free camera (e.g. the viewer's) with the composers applied - the splat room
+        behind the robot, desk and boxes - and the robot's head and legs shown. RGB uint8."""
+        renderer = self.renderer_of(size)
+        opt = mujoco.MjvOption()
+        opt.geomgroup[:] = 0
+        opt.geomgroup[list(self.camera_groups)] = 1
+        opt.geomgroup[5] = 1
+        with lock:
+            renderer.update_scene(data, camera=mjv_cam, scene_option=opt)
+        glc = renderer.scene.camera[0]
+        fwd, up = np.array(glc.forward, float), np.array(glc.up, float)
+        mat = np.stack([np.cross(fwd, up), up, -fwd], axis=1)
+        fovy = float(np.degrees(2 * np.arctan2(glc.frustum_top, glc.frustum_near)))
+        rgb = renderer.render().copy()
+        for compose in self.composers:
+            rgb = compose(renderer, rgb, name, np.array(glc.pos, float), mat, fovy)
+        return rgb
+
+    def renderer_of(self, size):
+        w, h = size
+        r = self.renderers.get((w, h))
+        if r is None:
+            r = self.renderers[(w, h)] = mujoco.Renderer(self.model, height=h, width=w)
+        return r
+
+    def capture(self, data, lock, names, shadows=(), jpeg=True):
+        """{camera name: RGB uint8} for `names`, as a client of the image server receives them."""
+        out = {}
+        for name in names:
+            rgb = self.render_camera(data, lock, self.model.camera(name).id, name, name in shadows)
+            for effect in self.effects:
+                rgb = effect(rgb, name)
+            if jpeg:
+                ok, jpg = cv2.imencode(".jpg", cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR), self.encode_params)
+                rgb = cv2.cvtColor(cv2.imdecode(jpg, cv2.IMREAD_COLOR), cv2.COLOR_BGR2RGB)
+            out[name] = rgb
+        return out
+
+
+class CameraServer(CameraRenderer):
     """Answers teleimager's config request and publishes one JPEG stream per camera topic.
 
     Uses teleimager's own ZMQ classes so the wire format matches xr_teleoperate's ImageClient.
@@ -255,9 +348,7 @@ class CameraServer:
     def __init__(self, model, args, cameras):
         from teleimager.image_client import ZMQ_PublisherManager, ZMQ_Responser
 
-        self.args = args
-        self.effects = [a.camera_effects for a in getattr(args, "addons", []) if hasattr(a, "camera_effects")]
-        self.renderer = mujoco.Renderer(model, height=args.img_h, width=args.img_w)
+        super().__init__(model, args)
         self.frames = 0    # rendered frames (run() reports the rate)
         self.streams = []  # (topic, zmq port, [camera ids], shadows)
         self.preview = {}  # zmq port -> latest published RGB image
@@ -268,10 +359,11 @@ class CameraServer:
             zmq_port += args.port_offset
             names = cameras.get(topic, [])
             enabled = bool(names)
+            w, h = self.size(names[0]) if names else (args.img_w, args.img_h)
             self.cam_config[topic] = {
                 "enable_zmq": enabled, "zmq_port": zmq_port,
                 "enable_webrtc": False, "webrtc_port": webrtc_port, "type": "mujoco",
-                "image_shape": [args.img_h, args.img_w * max(1, len(names))],
+                "image_shape": [h, w * max(1, len(names))],
                 "binocular": len(names) == 2, "fps": int(args.fps),
             }
             if enabled:
@@ -281,7 +373,6 @@ class CameraServer:
         self.responser = ZMQ_Responser(self.cam_config, port=args.config_port + args.port_offset)
         self.publisher = ZMQ_PublisherManager.get_instance()
         self.queue = queue.Queue(maxsize=1)
-        self.encode_params = [cv2.IMWRITE_JPEG_QUALITY, args.jpeg_quality]
         threading.Thread(target=self._encode_loop, daemon=True).start()
 
     def describe(self):
@@ -294,10 +385,7 @@ class CameraServer:
         for _, port, cam_ids, shadows in self.streams:
             views = []
             for cam_id, name in cam_ids:
-                with lock:
-                    self.renderer.update_scene(data, camera=cam_id)
-                self.renderer.scene.flags[mujoco.mjtRndFlag.mjRND_SHADOW] = shadows
-                views.append((name, self.renderer.render().copy()))
+                views.append((name, self.render_camera(data, lock, cam_id, name, shadows)))
             frames.append((port, views))
         self.frames += 1
         if self.queue.full():
@@ -444,7 +532,8 @@ class G1XrSim:
             now = time.monotonic()
             if self.last_arm_sdk_time is None or now - self.last_arm_sdk_time > CMD_TIMEOUT:
                 self.arm_sdk_waist0, self.waist_from_sdk = waist, False   # a new sender connected
-            elif not self.waist_from_sdk and abs(waist - self.arm_sdk_waist0) > 1e-4:
+            elif not self.waist_from_sdk and abs(waist - self.arm_sdk_waist0) > 1e-4 \
+                    and self.args.motion_waist == "follow":
                 self.waist_from_sdk = True
                 print("[sim] waist yaw is commanded through rt/arm_sdk; the right stick turns the body")
             self.arm_sdk[:] = c
@@ -723,6 +812,10 @@ class G1XrSim:
         shown_fixed = None
         # A second window with the robot's own camera views, next to the viewer.
         cam_window, last_window = bool(cam and viewer and not args.no_camera_window), 0.0
+        # A third one: what the viewer shows, re-rendered with the add-ons' composers (lab_scene: the room is the
+        # lab360 Gaussian splat, which MuJoCo's own viewer cannot draw). Follows the viewer's camera.
+        splat_window = bool(cam and viewer and cam.composers and not args.no_splat_window)
+        last_splat = 0.0
         self.running = True
         for sig in (signal.SIGINT, signal.SIGTERM):
             signal.signal(sig, lambda *_: setattr(self, "running", False))
@@ -749,6 +842,16 @@ class G1XrSim:
                 if cam_window and now - last_window >= 0.1:
                     last_window = now
                     cam.show()
+                if splat_window and now - last_splat >= 1.0 / args.splat_window_fps:
+                    last_splat = now
+                    vc = mujoco.MjvCamera()
+                    with viewer.lock():
+                        vc.type, vc.fixedcamid, vc.trackbodyid = viewer.cam.type, viewer.cam.fixedcamid, viewer.cam.trackbodyid
+                        vc.lookat[:], vc.distance = viewer.cam.lookat, viewer.cam.distance
+                        vc.azimuth, vc.elevation = viewer.cam.azimuth, viewer.cam.elevation
+                    view = cam.render_free(self.data, self.sim_lock, vc)
+                    cv2.imshow("G1 in the lab (Gaussian splat) - follows the MuJoCo viewer", cv2.cvtColor(view, cv2.COLOR_RGB2BGR))
+                    cv2.waitKey(1)
                 if video and now - last_video >= 1 / 15:
                     last_video = now
                     with self.sim_lock:

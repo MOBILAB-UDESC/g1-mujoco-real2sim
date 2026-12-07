@@ -45,7 +45,7 @@ def test_one_side_of_the_box_faces_the_robot():
         scene = L.sample_scene(rng)
         _, _, (wrap, wyaw) = placed(scene)
         off = np.degrees(wyaw - np.arctan2(wrap[1], wrap[0]) - np.radians(90 * scene["wrap"]["face"]))
-        assert abs(off) <= L.SCENE["wrap_yaw"] + 0.01
+        assert L.SCENE["wrap_yaw"][0] - 0.01 <= off <= L.SCENE["wrap_yaw"][1] + 0.01
 
 
 def test_requested_strata_are_kept_and_a_seed_repeats_the_scene():
@@ -55,8 +55,7 @@ def test_requested_strata_are_kept_and_a_seed_repeats_the_scene():
     assert a == b
     assert a["wrap"]["flip"] == 1 and a["wrap"]["face"] == 2 and a["light"]["band"] == 0
     assert a["wrap"]["far"] <= 1 / 3
-    lo, hi = L.SCENE["wrap_gap"]
-    assert a["wrap"]["gap"] >= lo + 2 * (hi - lo) / 3
+    assert a["wrap"]["side"] >= 2 / 3      # cell [*, 2]: the last third of the side range (0-1 over the gaps)
     assert a["desk"][0] >= np.mean(L.SCENE["desk_x"]) and a["desk"][1] <= np.mean(L.SCENE["desk_y"])
     assert L.SCENE["light_bands"][0][0] <= a["light"]["level"] <= L.SCENE["light_bands"][0][1]
 

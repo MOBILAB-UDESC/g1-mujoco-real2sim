@@ -84,8 +84,9 @@ def build_mesh():
         x = q * HALF + normal * bumps(q)[:, None]
         x[:, :2] *= profile(q[:, 2])[:, None]
         x[:, 2] = np.maximum(x[:, 2] + HALF[2], 0.0)                           # origin = bottom face centre
-        if axis == 2 and sign < 0:
-            x[:, 2] = 0.0
+        # Flat bottom: the bottom face AND the bottom row of every side face (the same points) at z = 0, so the
+        # faces meet there. Only flattening the bottom face left a 1.5 mm crack all around its edge.
+        x[np.isclose(p[:, 2], -1.0), 2] = 0.0
         # Atlas UV: u runs left->right as seen from outside, v up; a 3 % margin keeps tiles from bleeding.
         u = (uu.reshape(-1) + 1) / 2
         v = (vv.reshape(-1) + 1) / 2
@@ -104,6 +105,8 @@ def build_mesh():
                 faces += [(a, b, c), (a, c, d)] if ccw else [(a, c, b), (a, d, c)]
     verts = np.array(verts)
     faces = np.array(faces)
+    open_edges = count_open_edges(verts, faces)
+    assert open_edges == 0, f"wrapped box mesh has {open_edges} open edges"
     # Smooth normals across the face borders: average face normals over vertices at the same position.
     fn = np.cross(verts[faces[:, 1]] - verts[faces[:, 0]], verts[faces[:, 2]] - verts[faces[:, 0]])
     key = {}
@@ -124,6 +127,44 @@ def build_mesh():
         for a, b, c in faces + 1:
             f.write(f"f {a}/{a}/{a} {b}/{b}/{b} {c}/{c}/{c}\n")
     return verts
+
+
+def count_open_edges(verts, faces):
+    """Edges used by only one triangle, with vertices at the same position counted as one (faces are separate
+    vertex sets that meet along their borders)."""
+    key = {}
+    ids = np.array([key.setdefault(tuple(np.round(v, 6)), len(key)) for v in verts])
+    f = ids[faces]
+    edges = np.sort(np.concatenate([f[:, [0, 1]], f[:, [1, 2]], f[:, [2, 0]]]), axis=1)
+    edges = edges[edges[:, 0] != edges[:, 1]]   # collapsed triangles at the pinched corners
+    _, counts = np.unique(edges, axis=0, return_counts=True)
+    return int(np.sum(counts == 1))
+
+
+SEAM_PX = 64   # px (of a 512 px tile) over which a tile's border blends into the shared seam colour
+
+
+def seamless(atlas, width=SEAM_PX):
+    """No visible seams where two faces meet. Each face has its own tile, so along every box edge the two
+    tiles' brightness and colour jump (and photo borders leave light rims): it looks like stitching. Near its
+    border each tile's low-frequency part (colour, shading) fades to the same value for all tiles, while the
+    fine detail (bubbles, creases, and the cardboard showing through) is kept everywhere."""
+    out = atlas.astype(np.float32).copy()
+    h = out.shape[0]
+    n = out.shape[1] // h
+    lows = [cv2.GaussianBlur(out[:, k * h:(k + 1) * h], (0, 0), width / 2.5) for k in range(n)]
+    # the shared value: the tiles' overall mean colour (their borders are brighter than their middles - the
+    # photos catch light at the box's edges - and fading to that would leave a light band along every edge)
+    seam = np.mean([lo.reshape(-1, 3).mean(0) for lo in lows], axis=0)
+    yy, xx = np.mgrid[0:h, 0:h]
+    dist = np.minimum(np.minimum(yy, h - 1 - yy), np.minimum(xx, h - 1 - xx)).astype(np.float32)
+    w = np.clip(dist / width, 0, 1)
+    w = (w * w * (3 - 2 * w))[..., None]          # smoothstep: 0 at the edge, 1 inside
+    for k, lo in enumerate(lows):
+        tile = out[:, k * h:(k + 1) * h]
+        detail = tile - lo
+        out[:, k * h:(k + 1) * h] = w * lo + (1 - w) * seam + detail
+    return out
 
 
 def flatten_light(img, keep=0.5):
@@ -194,6 +235,7 @@ def build_texture_from_photos():
     # Photos under white studio light are much brighter than the lab: same overall colour as the texture that
     # was fitted to the robot's recordings.
     atlas *= OLD_MEAN_BGR / atlas.reshape(-1, 3).mean(0)
+    atlas = seamless(atlas)
     cv2.imwrite(TEX, np.clip(atlas, 0, 255).astype(np.uint8))
 
 

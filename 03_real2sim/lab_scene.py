@@ -25,6 +25,7 @@ import tempfile
 import cv2
 import mujoco
 import numpy as np
+import lab_assets
 from wrist_cameras import mat_to_quat
 
 REQUIRES = ["wrist_cameras"]
@@ -45,7 +46,16 @@ CAMERA_BLUR = {"cam_head": 0.75, "cam_left_wrist": 0.25, "cam_right_wrist": 0.6}
 CAMERA_NOISE = {"cam_head": 1.0, "cam_left_wrist": 0.5, "cam_right_wrist": 1.2}
 
 HEAD_GEOM_GROUP = 5  # robot head shell, pelvis and legs: hidden from the cameras, shown in the viewer
-VIEWER_GEOM_GROUPS = (HEAD_GEOM_GROUP,)
+ROOM_GEOM_GROUP = 3  # the hand-modelled room (scene_room.xml): seen by the robot's cameras, not by the viewer.
+                     # The collision shapes share group 3; they are transparent (scene_lab.xml, wrapped box panels)
+LAB360_GEOM_GROUP = 4  # the lab360 reconstruction mesh: seen by the viewer, not by the robot's cameras
+VIEWER_GEOM_GROUPS = (HEAD_GEOM_GROUP, LAB360_GEOM_GROUP)
+CAMERA_GEOM_GROUPS = (0, 1, 2, ROOM_GEOM_GROUP)   # what the robot's cameras render (CameraRenderer)
+LAB360_MESH = lab_assets.viewer("lab360_room.obj")      # tools/make_lab360_mesh.py
+LAB360_TEX = lab_assets.viewer("lab360_room.png")
+PANORAMA_FLOOR_HALF = 2.5   # m: the floor's half size with --viewer-room panorama
+ROOM360_MESH = lab_assets.viewer("lab360_room360.obj")   # tools/make_lab360_room.py
+ROOM360_TEX = lab_assets.viewer("lab360_room360.png")
 DEBUG_VIEW = {"lookat": [0.35, 0.12, 0.85], "distance": 1.5, "azimuth": 135, "elevation": -25}
 
 # Image streams served to xr_teleoperate / recorders: teleimager topic -> MuJoCo camera names.
@@ -64,6 +74,19 @@ LAB_CAMERAS = {
 HEAD_CAM_POS = [0.0576235 - 0.03, 0.01753, 0.42987 + 0.03]
 HEAD_CAM_PITCH_DEG = 52.5
 HEAD_CAM_FOVY = 42.9
+
+# Camera profiles: image size per camera (W, H) and, for v2, the calibration in calib/cameras_v2.json.
+#   v1  the first real recordings (real_waist, pick_cube_real) and every dataset made before: 640x480 each,
+#       head pose / FOV above, wrist cameras as in wrist_cameras.py.
+#   v2  the real robot since its head camera was re-mounted at a new viewing angle
+#       (mobilab-udesc/UnitreeG1-CubePickAndPlace-LeRobot-V2): head 960x540, wrists 424x240 (16:9). Poses and
+#       FOVs fitted on those recordings (tools/fit_cameras_v2.py).
+CAMERA_SIZES = {
+    "v1": {"cam_head": (640, 480), "cam_left_wrist": (640, 480), "cam_right_wrist": (640, 480)},
+    "v2": {"cam_head": (960, 540), "cam_left_wrist": (424, 240), "cam_right_wrist": (424, 240)},
+}
+CAMERAS_V2_JSON = os.path.join(HERE, "calib", "cameras_v2.json")
+OVERVIEW = dict(pos=[1.35, -0.85, 1.55], lookat=[0.30, 0.10, 0.90], fovy=52.0, size=(1280, 720))
 
 def look_rotation(forward, up_hint, roll_deg=0.0):
     """Frame whose -z looks along `forward` (MuJoCo camera convention), y ~ up_hint, then rolled."""
@@ -96,6 +119,9 @@ def _abs_assets(env, scene_dir):
 
 def add_args(p):
     p.add_argument("--head-fovy", type=float, default=None, help="lab: override the head camera vertical FOV")
+    p.add_argument("--camera-profile", choices=sorted(CAMERA_SIZES), default="v2",
+                   help="lab: camera sizes and calibration: v2 = the real robot now (head 960x540 at its new "
+                        "angle, wrists 424x240), v1 = 640x480 like the datasets recorded before")
     p.add_argument("--randomize", action="store_true",
                    help="lab: random object start poses + lighting/tint/camera jitter on every reset (sim2real)")
     p.add_argument("--seed", type=int, default=None, help="lab: random seed for --randomize")
@@ -104,12 +130,79 @@ def add_args(p):
                         "(the real box is 5-10 %% bigger; fixed for the whole run)")
     p.add_argument("--rigid-box", action="store_true",
                    help="lab: wrapped box as one rigid body, without the spring-loaded side panels")
+    p.add_argument("--grip", choices=["slip", "firm"], default=os.environ.get("G1_LAB_GRIP", "slip"),
+                   help="lab: hand-box friction model. slip (default): friction and box mass drawn per reset "
+                        "(GRIP ranges), no no-slip solver pass - a grip on the fingertips or off the box's middle "
+                        "lets it slide or turn, like on the real robot; firm: the old non-slipping grip")
+    p.add_argument("--background", choices=["splat", "room", "mix"], default="splat",
+                   help="lab: camera background. splat = the lab360 Gaussian splat behind the robot, desk and boxes "
+                        "(calib/splat_align.json); room = the hand-modelled room only; mix = splat, with the room in "
+                        f"{int(100 * 0.15)} %% of the resets")
+    p.add_argument("--viewer-room", choices=["room360", "panorama", "lab360", "model"], default="room360",
+                   help="lab: what MuJoCo's own viewer window shows around the desk (the robot's cameras always get "
+                        "the splat): room360 = the splat's 360-degree panorama projected on a box of the real room's "
+                        "size (tools/make_lab360_room.py; right at every zoom), panorama = the same image as the sky "
+                        "(only right from near the desk), lab360 = the capture's textured mesh, model = the "
+                        "hand-modelled room")
+    p.add_argument("--splat-quality", choices=["light", "full"], default="light",
+                   help="lab: which splat (light: 385k splats, ~35 ms per image; full: 2.4M, ~110 ms)")
 
 
 def build(spec, args, cameras, env_prefix):
     """Attach the lab environment, the calibrated mono head camera and the photometric calibration."""
     env = mujoco.MjSpec.from_file(LAB_XML)
     _abs_assets(env, HERE)
+    viewer_room = getattr(args, "viewer_room", "room360")
+    sky = {f: lab_assets.viewer(f"lab360_sky_{f}.png")
+           for f in ("right", "left", "up", "down", "front", "back")}
+    if viewer_room == "room360" and not (os.path.exists(ROOM360_MESH) and os.path.exists(ROOM360_TEX)):
+        viewer_room = "panorama"
+    if viewer_room == "panorama" and not all(map(os.path.exists, sky.values())):
+        viewer_room = "lab360"
+    if viewer_room == "lab360" and not (os.path.exists(LAB360_MESH) and os.path.exists(LAB360_TEX)):
+        viewer_room = "model"       # no lab capture (lab_assets/viewer): the viewer shows the hand-modelled room
+    if viewer_room in ("lab360", "panorama", "room360"):
+        # MuJoCo's viewer cannot draw the Gaussian splat. The hand-modelled room moves to a group only the robot's
+        # cameras draw (they use it for --background room / mix), and the viewer gets the lab from the capture
+        for g in env.geoms:
+            if str(g.material).startswith("room_"):
+                g.group = ROOM_GEOM_GROUP
+    if viewer_room == "room360":
+        # ... as a box of the real room's size with the splat's panorama projected on it (tools/make_lab360_room.py):
+        # floor and walls stay in place at any zoom. Its floor replaces MuJoCo's floor and the modelled foam mats
+        # in the viewer; both stay in the cameras' group 3 (collisions are not affected by groups).
+        env.geom("floor").group = ROOM_GEOM_GROUP
+        env.geom("foam_mats").group = ROOM_GEOM_GROUP
+        env.add_texture(name="lab360_room360", type=mujoco.mjtTexture.mjTEXTURE_2D, file=ROOM360_TEX)
+        mat = env.add_material(name="lab360_room360", emission=1.0, specular=0.0, shininess=0.0,
+                               rgba=[0.8, 0.8, 0.8, 1])
+        mat.textures[mujoco.mjtTextureRole.mjTEXROLE_RGB] = "lab360_room360"
+        env.add_mesh(name="lab360_room360", file=ROOM360_MESH, inertia=mujoco.mjtMeshInertia.mjMESH_INERTIA_SHELL)
+        env.worldbody.add_geom(name="lab360_room360", type=mujoco.mjtGeom.mjGEOM_MESH, meshname="lab360_room360",
+                               material="lab360_room360", contype=0, conaffinity=0, group=LAB360_GEOM_GROUP, mass=0)
+    elif viewer_room == "panorama":
+        # ... as a 360-degree panorama rendered from the splat (tools/make_lab360_skybox.py), MuJoCo's skybox
+        for t in list(env.textures):
+            if t.type == mujoco.mjtTexture.mjTEXTURE_SKYBOX:
+                env.delete(t)
+        t = env.add_texture(name="lab360_sky", type=mujoco.mjtTexture.mjTEXTURE_SKYBOX)
+        t.cubefiles = [sky["right"], sky["left"], sky["up"], sky["down"], sky["front"], sky["back"]]
+        # an infinite floor would cover the whole lower half of the panorama: the viewer gets one that ends
+        # PANORAMA_FLOOR_HALF from the robot (group 4); the real floor (collisions, and what the robot's cameras
+        # see in --background room / mix) stays infinite in the cameras' group 3
+        floor = env.geom("floor")
+        floor.group = ROOM_GEOM_GROUP
+        env.worldbody.add_geom(name="floor_viewer", type=mujoco.mjtGeom.mjGEOM_PLANE, material=floor.material,
+                               size=[PANORAMA_FLOOR_HALF, PANORAMA_FLOOR_HALF, 0.05], contype=0, conaffinity=0,
+                               group=LAB360_GEOM_GROUP)
+    elif viewer_room == "lab360" and os.path.exists(LAB360_MESH):
+        # ... as the textured reconstruction mesh of the same capture, lit by its own texture (emission)
+        env.add_texture(name="lab360_room", type=mujoco.mjtTexture.mjTEXTURE_2D, file=LAB360_TEX)
+        mat = env.add_material(name="lab360_room", emission=1.0, specular=0.0, shininess=0.0, rgba=[0.75, 0.75, 0.75, 1])
+        mat.textures[mujoco.mjtTextureRole.mjTEXROLE_RGB] = "lab360_room"
+        env.add_mesh(name="lab360_room", file=LAB360_MESH, inertia=mujoco.mjtMeshInertia.mjMESH_INERTIA_SHELL)
+        env.worldbody.add_geom(name="lab360_room", type=mujoco.mjtGeom.mjGEOM_MESH, meshname="lab360_room",
+                               material="lab360_room", contype=0, conaffinity=0, group=LAB360_GEOM_GROUP, mass=0)
     build_wrapped_box(env, getattr(args, "wrap_scale", None), soft=not getattr(args, "rigid_box", False))
     spec.attach(env, prefix=env_prefix, frame=spec.worldbody.add_frame())
     for attr in ("ambient", "diffuse", "specular"):  # the lab's lighting (attach keeps the robot file's <visual>)
@@ -124,11 +217,17 @@ def build(spec, args, cameras, env_prefix):
     # Friction that holds: with MuJoCo's default soft friction a squeezed box slowly turns in the grip
     # (it ends up hanging below the hands like a pendulum), which a gloved hand on bubble wrap does not do.
     # Elliptic friction cones, a stiffer friction constraint and a few no-slip iterations stop that creep.
-    grip = os.environ.get("G1_LAB_GRIP", "firm")
+    grip = getattr(args, "grip", os.environ.get("G1_LAB_GRIP", "slip"))
+    spec.option.cone = mujoco.mjtCone.mjCONE_ELLIPTIC
     if grip == "firm":
-        spec.option.cone = mujoco.mjtCone.mjCONE_ELLIPTIC
         spec.option.impratio = 10.0
         spec.option.noslip_iterations = 4
+    else:
+        # A real gloved hand on bubble wrap holds firmly only with enough of the hand on the box: no no-slip
+        # pass (it pins any touching contact in place) and a softer friction constraint, so a squeeze at the
+        # fingertips, or far off the box's middle, lets the box slide down or turn (calib: tools/slip_map.py).
+        spec.option.impratio = float(os.environ.get("G1_LAB_IMPRATIO", GRIP["impratio"]))
+        spec.option.noslip_iterations = int(os.environ.get("G1_LAB_NOSLIP", GRIP["noslip"]))
 
     # The real head camera looks out through the visor; Unitree's head mesh is a solid shell that the
     # camera (at its calibrated pose) would see from inside. Put it in render group 5: cameras use the
@@ -150,12 +249,67 @@ def build(spec, args, cameras, env_prefix):
     cam.name = "cam_head"
     cam.pos = HEAD_CAM_POS
     cam.quat = head_camera_quat(HEAD_CAM_PITCH_DEG)
-    cam.fovy = getattr(args, "head_fovy", None) or HEAD_CAM_FOVY
+    cam.fovy = HEAD_CAM_FOVY
+    # A third-person camera for watching (overview videos; never recorded into datasets): in front of the desk,
+    # to its right, looking back at the robot - the splat room behind it.
+    ov = spec.worldbody.add_camera()
+    ov.name = "cam_overview"
+    look, eye = np.array(OVERVIEW["lookat"]), np.array(OVERVIEW["pos"])
+    ov.pos = eye
+    ov.quat = mat_to_quat(look_rotation(look - eye, np.array([0.0, 0.0, 1.0])))
+    ov.fovy = OVERVIEW["fovy"]
+    profile = getattr(args, "camera_profile", "v2")
+    args.camera_sizes = dict(CAMERA_SIZES[profile], cam_overview=OVERVIEW["size"])
+    if profile == "v2":
+        apply_camera_calib(spec, camera_calib_v2())
+    if getattr(args, "head_fovy", None):
+        cam.fovy = args.head_fovy
     return {**cameras, **LAB_CAMERAS}
 
 
+def camera_calib_v2():
+    """calib/cameras_v2.json: {camera: {pos, quat | pitch_deg, fovy}} in the camera's parent body frame."""
+    if os.path.exists(CAMERAS_V2_JSON):
+        return json.load(open(CAMERAS_V2_JSON))
+    print(f"[lab] {CAMERAS_V2_JSON} missing: v2 camera sizes with the v1 poses (run tools/fit_cameras_v2.py)")
+    return {}
+
+
+def apply_camera_calib(spec, calib):
+    for name, cal in calib.items():
+        if not isinstance(cal, dict):
+            continue
+        cam = next((c for c in spec.cameras if c.name == name), None)
+        if cam is None:
+            continue
+        if "pos" in cal:
+            cam.pos = cal["pos"]
+        if "quat" in cal:
+            cam.quat = cal["quat"]
+        elif "pitch_deg" in cal:
+            cam.quat = head_camera_quat(cal["pitch_deg"])
+        if "fovy" in cal:
+            cam.fovy = cal["fovy"]
+
+
 def make_task(model, prefix, args):
-    return LabTask(model, prefix, getattr(args, "randomize", False), getattr(args, "seed", None))
+    task = LabTask(model, prefix, getattr(args, "randomize", False), getattr(args, "seed", None),
+                   grip=getattr(args, "grip", "slip"), background=getattr(args, "background", "room"),
+                   splat_quality=getattr(args, "splat_quality", "light"))
+    global TASK
+    TASK = task
+    return task
+
+
+TASK = None   # the LabTask of this process (compose_view needs its splat background)
+
+
+def compose_view(renderer, rgb, name, cam_pos, cam_mat, fovy):
+    """Camera-server hook, right after MuJoCo rendered camera `name`: the splat behind the foreground."""
+    bg = TASK.background if TASK is not None else None
+    if bg is None:
+        return rgb
+    return bg.compose(renderer, rgb, cam_pos, cam_mat, fovy)
 
 
 # ----------------------------------------------------------------------------------------------
@@ -181,6 +335,9 @@ def build_wrapped_box(env, scale=None, soft=True):
     s = np.ones(3) if scale is None else np.asarray(scale, float)
     half = WRAP_COL_HALF * s
     body = env.body(WRAP)
+    # the shelf the box is parked on between the cycles of a long episode (LabTask.park_wrap); not drawn
+    shelf = env.worldbody.add_body(name="wrap_park", pos=PARK - [0, 0, 0.05])
+    shelf.add_geom(type=mujoco.mjtGeom.mjGEOM_BOX, size=[0.5, 0.5, 0.05], group=4, rgba=[0.2, 0.2, 0.2, 1])
     env.mesh(WRAP).scale = s
     col = env.geom("wrapped_box_col")
     col.pos = [0, 0, half[2]]
@@ -211,7 +368,7 @@ def build_wrapped_box(env, scale=None, soft=True):
         # two still slides in; a rigid full-size box would hang on the rim.
         panel.add_geom(name=f"{WRAP}_panel_{name}", type=mujoco.mjtGeom.mjGEOM_BOX, size=size, mass=PANEL_MASS,
                        contype=2, conaffinity=0, condim=4, friction=[1.5, 0.06, 0.001], group=3,
-                       rgba=[0.8, 0.2, 0.2, 0.3])
+                       rgba=[0.8, 0.2, 0.2, 0.0])   # invisible: group 3 is also drawn by the robot's cameras
     return half
 
 
@@ -226,11 +383,20 @@ BOX_OUTER_HALF = np.array([0.165, 0.245])
 WALL_H = 0.18
 WRAP_LUMPS = 0.004  # the bubble wrap's lumps stick out this far beyond the collision box
 
+# --grip slip: per reset, hand-box friction (gloves and the box's panels) and the box's mass factor.
+# Solver: impratio 10 without the no-slip pass. Measured (04_recording/g1lab/scripted/slip_map.py, friction 0.9):
+# a grip 5.5 cm behind the box's middle holds like the old firm grip (box moves 4.7 cm / 7 deg in the hands, the
+# panels' give; firm: 4.4 cm / 8 deg), one 7.5 cm behind it swings 23 deg, and at friction 0.3-0.45 drops the box.
+GRIP = dict(friction=(0.45, 0.9), mass=(0.8, 1.4), impratio=10.0, noslip=0)
+PARK = np.array([0.0, -8.0, -5.0])   # where the wrapped box waits between cycles of a long episode: on a
+                                     # hidden shelf far below the floor, out of every camera's view
+
 # Ranges of --randomize, per reset. Positions are in the desk's own frame; the whole desk (with both
 # boxes) then moves relative to the robot. sample_scene() draws from them.
 SCENE = dict(
     desk_x=(-0.05, 0.02),    # m, desk relative to the robot: up to 5 cm nearer, 2 cm farther. Farther than that
-    desk_y=(-0.05, 0.02),    # (or more to the left) the arms cannot get the box over the cardboard box's walls
+    desk_y=(-0.03, 0.02),    # (or more to the left) the arms cannot get the box over the cardboard box's walls;
+                             # more than 3 cm to the right, few box positions have a plan (4 of 14 scenes)
     desk_sum=(-0.055, 0.015),  # m, limits on desk x + y: two corners of that square are left out. With the
                              # desk both nearer and more to the right, the wrapped box ends up at the end of
                              # the arms' reach with the cardboard box in the left arm's way (no scripted plan
@@ -239,9 +405,13 @@ SCENE = dict(
     desk_yaw=2.0,            # deg
     card_xy=0.01,            # m, cardboard box on the desk (glued on the real setup)
     card_yaw=2.0,            # deg
-    wrap_gap=(0.14, 0.28),   # m, free space between the wrapped box and the cardboard box: the gloved hand
-                             # that goes in there is 8 cm thick
-    wrap_yaw=10.0,           # deg, around "one of the four sides squarely faces the robot"
+    wrap_gap=(0.10, 0.60),   # m, free space between the wrapped box and the cardboard box: from a gap the
+                             # 8 cm gloved hand still fits into, to the desk's right edge (DESK_SIDE_MARGIN)
+                             # or as far right as the arms reach, whichever is nearer; the scene's "side"
+                             # (0-1) picks a point in between
+    wrap_yaw=(-4.0, 12.0),   # deg, around "one of the four sides squarely faces the robot". Not symmetric: turned
+                             # clockwise the right arm has to tuck in against the torso (plans for 4 of 21 random
+                             # scenes with negative yaw, 17 of 19 with positive; none at +-20 deg)
     light_bands=((0.55, 0.8), (0.8, 1.2), (1.2, 1.5)),  # dim, normal, bright: scales every light
     light_each=(0.8, 1.25),  # each ceiling light on top of the level
     light_tint=0.06,         # warm / cool: red and blue move in opposite directions
@@ -253,7 +423,37 @@ CELLS = 3  # strata per axis for the wrapped box position (a "cell" of the 3 x 3
 # sides. WRAP_NEAR keeps it off the hands' rest pose just in front of the hips.
 WRAP_REACH = 0.44   # m, box centre to the robot's vertical axis, at most
 WRAP_NEAR = 0.215   # m, the box's nearest point along x, at least
-DESK_FAR_EDGE = 0.225 - 0.02  # m from the desk centre along x: keep the box on the desk
+DESK_FAR_EDGE = 0.225 - 0.01  # m from the desk centre along x: keep the box on the desk
+DESK_SIDE_MARGIN = 0.01       # m, box to the desk's right edge (desk half length 0.625)
+
+
+REACH_MAP_JSON = os.path.join(HERE, "calib", "reach_map.json")
+
+
+def _load_reach():
+    """Box centre positions (robot frame) where the scripted planner found a plan, from
+    04_recording/g1lab/scripted/reach_map.py: (points (N, 2), grid step) or None."""
+    if not os.path.exists(REACH_MAP_JSON):
+        return None
+    d = json.load(open(REACH_MAP_JSON))
+    pts = np.array([[r["x"], r["y"]] for r in d["results"] if r["ok"]], float)
+    if not len(pts):
+        return None
+    step = float(np.median(np.diff(d["xs"]))) if len(d["xs"]) > 1 else 0.03
+    return pts, step
+
+
+REACH = _load_reach()
+
+
+def reachable(xy):
+    """(N,) bool: box centres within one grid step of a planned position (all True without a reach map)."""
+    xy = np.atleast_2d(xy)
+    if REACH is None:
+        return np.ones(len(xy), bool)
+    pts, step = REACH
+    d = np.min(np.linalg.norm(xy[:, None, :] - pts[None], axis=2), axis=1)
+    return d <= 1.01 * step
 
 
 def _in_cell(rng, lo, hi, k, n=CELLS):
@@ -276,11 +476,10 @@ def _desk_offset(rng, ix, iy):
 def sample_scene(rng, want=None, ncam=3, nlight=3):
     """One randomised scene as plain numbers. `want` may fix strata (used by the recorder to balance the
     dataset): flip 0/1 (upright / upside down), face 0-3 (which side faces the robot), cell [ix, iy]
-    (third of the near-far range, third of the gap range), desk [ix, iy] (0/1: nearer or farther half of its x and y range),
+    (third of the near-far range, third of the side range), desk [ix, iy] (0/1: nearer or farther half of its x and y range),
     light 0-2 (dim / normal / bright). Everything else is drawn from SCENE."""
     want = want or {}
     S = SCENE
-    cell = want.get("cell", (None, None))
     dx, dy = want.get("desk", (None, None))
     band = int(want["light"]) if "light" in want else int(rng.integers(len(S["light_bands"])))
     tint = float(rng.uniform(-S["light_tint"], S["light_tint"]))
@@ -288,15 +487,24 @@ def sample_scene(rng, want=None, ncam=3, nlight=3):
         desk=_desk_offset(rng, dx, dy) + [float(rng.uniform(-S["desk_yaw"], S["desk_yaw"]))],
         card=[float(rng.uniform(-S["card_xy"], S["card_xy"])), float(rng.uniform(-S["card_xy"], S["card_xy"])),
               float(rng.uniform(-S["card_yaw"], S["card_yaw"]))],
-        wrap=dict(far=_in_cell(rng, 0.0, 1.0, cell[0]),  # 0 = as near as allowed, 1 = as far as the arms reach
-                  gap=_in_cell(rng, *S["wrap_gap"], cell[1]),
-                  yaw=float(rng.uniform(-S["wrap_yaw"], S["wrap_yaw"])),
-                  face=int(want["face"]) if "face" in want else int(rng.integers(4)),
-                  flip=int(want["flip"]) if "flip" in want else int(rng.integers(2))),
+        wrap=sample_wrap(rng, want),
         light=dict(band=band, level=float(rng.uniform(*S["light_bands"][band])),
                    each=rng.uniform(*S["light_each"], nlight).tolist(), tint=[1 + tint, 1.0, 1 - tint]),
         fov=rng.uniform(1 - S["fov"], 1 + S["fov"], ncam).tolist(),
     )
+
+
+def sample_wrap(rng, want=None):
+    """The wrapped box's part of a scene: far (0 = as near as allowed, 1 = as far as the arms reach), side
+    (0 = next to the cardboard box, 1 = as far right as the desk / the arms allow), yaw jitter, face, flip."""
+    want = want or {}
+    S = SCENE
+    cell = want.get("cell", (None, None))
+    return dict(far=_in_cell(rng, 0.0, 1.0, cell[0]),
+                side=_in_cell(rng, 0.0, 1.0, cell[1]),
+                yaw=float(rng.uniform(*S["wrap_yaw"])),
+                face=int(want["face"]) if "face" in want else int(rng.integers(4)),
+                flip=int(want["flip"]) if "flip" in want else int(rng.integers(2)))
 
 
 def _yaw_extent(half_xy, yaw):
@@ -323,18 +531,38 @@ def place_objects(scene, wrap_half, desk0, card0, wrap0):
     half = wrap_half[:2] + WRAP_LUMPS
     wall_y = card[1] - _yaw_extent(BOX_OUTER_HALF, cyaw)  # outer face of the wall next to the wrapped box
     turn = np.radians(90.0 * w["face"] + w["yaw"])
-    yaw, gap = turn, w["gap"]   # yaw in the desk frame; refined below, it depends on where the box ends up
+    yaw = turn                  # yaw in the desk frame; refined below, it depends on where the box ends up
     xs = desk0[0] + np.linspace(-0.2, DESK_FAR_EDGE, 60)
-    for _ in range(40):
+    desk_right = desk0[1] - 0.625 + DESK_SIDE_MARGIN     # the desk's right edge (desk frame), less a margin
+
+    def feasible(gap, yaw):
         ext_x, ext_y = _yaw_extent(half[::-1], yaw), _yaw_extent(half, yaw)
         y = wall_y - gap - ext_y
+        if y - ext_y < desk_right:
+            return y, None
         world = np.array([to_world([x, y, wrap0[2]]) for x in xs])
         ok = (world[:, 0] - ext_x >= WRAP_NEAR) & (np.hypot(world[:, 0], world[:, 1]) <= WRAP_REACH) & \
-             (xs + ext_x <= desk0[0] + DESK_FAR_EDGE)
-        if not ok.any():      # too far to the side for the arms: move it toward the cardboard box
-            gap -= 0.01
-            continue
-        lo, hi = xs[ok][0], xs[ok][-1]
+             (xs + ext_x <= desk0[0] + DESK_FAR_EDGE) & reachable(world[:, :2])
+        return y, (xs[ok] if ok.any() else None)
+
+    for _ in range(40):
+        if "gap" in w:            # older scene descriptions: a gap in metres
+            gap = w["gap"]
+            while gap > 0 and feasible(gap, yaw)[1] is None:
+                gap -= 0.01
+        else:                     # side 0-1 over the gaps that have a reachable spot on the desk
+            g_lo, g_hi = SCENE["wrap_gap"]
+            gaps = np.arange(g_lo, g_hi + 1e-9, 0.01)
+            ok_gaps = [g for g in gaps if feasible(g, yaw)[1] is not None]
+            if not ok_gaps:
+                ok_gaps = [0.06]
+            gap = ok_gaps[0] + w["side"] * (ok_gaps[-1] - ok_gaps[0])
+            while feasible(gap, yaw)[1] is None and gap > 0:
+                gap -= 0.005
+        y, ok_xs = feasible(gap, yaw)
+        if ok_xs is None:
+            ok_xs = xs[:1]
+        lo, hi = ok_xs[0], ok_xs[-1]
         wrap = to_world([lo + w["far"] * (hi - lo), y, wrap0[2]])
         # One of the box's sides squarely faces the robot (plus the yaw jitter), wherever the box stands.
         new = np.arctan2(wrap[1], wrap[0]) + turn - dyaw
@@ -365,9 +593,21 @@ class LabTask:
 
     arm_home = ARM_START  # held by the sim until a controller connects, and set on reset
 
-    def __init__(self, model, prefix, randomize=False, seed=None):
+    def __init__(self, model, prefix, randomize=False, seed=None, grip="slip", background="room",
+                 splat_quality="light"):
         self.m, self.prefix, self.randomize = model, prefix, randomize
         self.rng = np.random.default_rng(seed)
+        self.grip = grip
+        self.background_mode = background
+        self.background = None
+        if background in ("splat", "mix") and not lab_assets.have_splat(splat_quality):
+            print(f"[lab] WARNING: --background {background} but no Gaussian splat in {lab_assets.SPLAT_DIR} "
+                  f"(or no splat_align.json): the cameras see the hand-modelled room instead. To get one: "
+                  f"{lab_assets.HOW_TO_GET}", flush=True)
+            background = self.background_mode = "room"
+        if background in ("splat", "mix"):
+            from splat.background import SplatBackground
+            self.background = SplatBackground(model, quality=splat_quality, env_prefix=prefix)
         self.wrap = model.body(prefix + WRAP).id
         self.box = model.body(prefix + CARDBOARD).id
         self.desk = model.body(prefix + DESK).id
@@ -386,10 +626,23 @@ class LabTask:
         self.head_ambient0 = np.array(model.vis.headlight.ambient)
         self.head_diffuse0 = np.array(model.vis.headlight.diffuse)
         self.mat_rgba0 = model.mat_rgba.copy()
-        self.cam_pos0 = model.cam_pos.copy()
-        self.cam_quat0 = model.cam_quat.copy()
-        self.cam_fovy0 = model.cam_fovy.copy()
+        # the robot's cameras (randomised); cam_overview is only for watching and draws no random numbers, so a
+        # recording is reproduced exactly whether or not it is filmed from outside
+        self.cams = np.array([i for i in range(model.ncam) if model.camera(i).name != "cam_overview"], int)
+        self.cam_pos0 = model.cam_pos[self.cams].copy()
+        self.cam_quat0 = model.cam_quat[self.cams].copy()
+        self.cam_fovy0 = model.cam_fovy[self.cams].copy()
         self.scene = None
+        # grip: the gloves' and the wrapped box's friction, the box's mass (--grip slip randomises them)
+        self.wrap_bodies = [i for i in range(model.nbody) if model.body(i).name.startswith(prefix + WRAP)]
+        glove_bodies = {model.body(f"{side}_wrist_yaw_link").id for side in ("left", "right")}
+        self.grip_geoms = [g for g in range(model.ngeom)
+                           if (model.geom_bodyid[g] in self.wrap_bodies or model.geom_bodyid[g] in glove_bodies)
+                           and (model.geom_contype[g] or model.geom_conaffinity[g])]
+        self.friction0 = model.geom_friction[self.grip_geoms].copy()
+        self.wrap_mass0 = model.body_mass[self.wrap].copy()
+        self.wrap_inertia0 = model.body_inertia[self.wrap].copy()
+        self.parked = False
 
     def _free_qpos(self, body):
         jnt = self.m.body_jntadr[body]
@@ -405,22 +658,74 @@ class LabTask:
         data.qpos[qa:qa + nq] = m.qpos0[qa:qa + nq]
         data.qvel[va:va + nq - 1] = 0.0
         if not (randomize_objects or want):
+            self.apply_grip(dict(friction=float(np.mean(GRIP["friction"])), mass=1.0) if self.grip == "slip" else None)
+            self.parked = False
             m.body_pos[self.desk], m.body_quat[self.desk] = self.desk_pos0, [1, 0, 0, 0]
             m.body_pos[self.box], m.body_quat[self.box] = self.box_pos0, [1, 0, 0, 0]
             self.scene = None
             return
         rng = np.random.default_rng(want["seed"]) if want and "seed" in want else self.rng
-        scene = sample_scene(rng, want, m.ncam, m.nlight)
-        (desk, dyaw), (card, cyaw), (wrap, wyaw) = place_objects(scene, self.wrap_half, self.desk_pos0,
-                                                                  self.box_pos0, self.wrap_pos0)
+        if want and (want.get("park") or want.get("wrap_only")) and self.scene is not None:
+            # long episodes: only the wrapped box changes - taken away, or put back on the desk at a new spot;
+            # desk, cardboard box, lights, cameras and grip stay as they are
+            if want.get("park"):
+                self.park_wrap(data)
+            else:
+                self.scene = dict(self.scene, wrap=sample_wrap(rng, want))
+                self._place_wrap(data, self.scene)
+            return
+        scene = sample_scene(rng, want, len(self.cams), m.nlight)
+        (desk, dyaw), (card, cyaw), _ = place_objects(scene, self.wrap_half, self.desk_pos0, self.box_pos0,
+                                                      self.wrap_pos0)
         m.body_pos[self.desk], m.body_quat[self.desk] = desk, _quat_yaw(dyaw)
         m.body_pos[self.box], m.body_quat[self.box] = card, _quat_yaw(cyaw)
+        if want and "grip" in want:          # a fixed grip (sweeps: tools/slip_map.py)
+            scene["grip"] = dict(want["grip"])
+        elif self.grip == "slip":
+            scene["grip"] = dict(friction=float(rng.uniform(*GRIP["friction"])), mass=float(rng.uniform(*GRIP["mass"])))
+        self.apply_grip(scene.get("grip"))
+        self.scene = scene
+        self._place_wrap(data, scene)
+        if self.randomize or want:
+            self.randomize_appearance(rng, scene)
+        if self.background is not None:
+            use = self.background_mode == "splat" or rng.random() >= 0.15
+            scene["background"] = "splat" if use else "room"
+            light = scene["light"]
+            self.background.set_episode(rng, light_level=light["level"], tint=light["tint"], enabled=use)
+
+    def apply_grip(self, grip):
+        """Friction of the gloves and the wrapped box (sliding coefficient) and the box's mass factor."""
+        m = self.m
+        m.geom_friction[self.grip_geoms] = self.friction0
+        m.body_mass[self.wrap], m.body_inertia[self.wrap] = self.wrap_mass0, self.wrap_inertia0
+        if grip:
+            m.geom_friction[self.grip_geoms, 0] = grip["friction"]
+            m.body_mass[self.wrap] = self.wrap_mass0 * grip["mass"]
+            m.body_inertia[self.wrap] = self.wrap_inertia0 * grip["mass"]
+
+    def _place_wrap(self, data, scene):
+        """Put the wrapped box at scene["wrap"] (at rest), given the desk and cardboard box of `scene`."""
+        m = self.m
+        qa, va = self._free_qpos(self.wrap)
+        nq = 7 + len(self.wrap_bodies) - 1
+        data.qpos[qa:qa + nq] = m.qpos0[qa:qa + nq]
+        data.qvel[va:va + nq - 1] = 0.0
+        _, _, (wrap, wyaw) = place_objects(scene, self.wrap_half, self.desk_pos0, self.box_pos0, self.wrap_pos0)
         flip = bool(scene["wrap"]["flip"])
         data.qpos[qa:qa + 3] = wrap + [0, 0, 2 * self.wrap_half[2] if flip else 0.0]  # body origin = "bottom" face
         data.qpos[qa + 3:qa + 7] = _quat_yaw(wyaw, flip)
-        self.scene = scene
-        if self.randomize or want:
-            self.randomize_appearance(rng, scene)
+        self.parked = False
+
+    def park_wrap(self, data):
+        """Take the wrapped box out of the scene (between the cycles of a long episode)."""
+        qa, va = self._free_qpos(self.wrap)
+        nq = 7 + len(self.wrap_bodies) - 1
+        data.qpos[qa:qa + nq] = self.m.qpos0[qa:qa + nq]
+        data.qpos[qa:qa + 3] = PARK + [0, 0, 0.001]
+        data.qpos[qa + 3:qa + 7] = [1, 0, 0, 0]
+        data.qvel[va:va + nq - 1] = 0.0
+        self.parked = True
 
     def object_poses(self, data):
         """World poses of the task objects, for rt/sim_state: body origins (wrapped box: the face that was
@@ -430,6 +735,8 @@ class LabTask:
                for name, b in ((WRAP, self.wrap), (CARDBOARD, self.box), (DESK, self.desk))}
         out[WRAP]["center"] = np.round(data.xipos[self.wrap], 4).tolist()
         out[WRAP]["half"] = np.round(self.wrap_half, 4).tolist()
+        out[WRAP]["parked"] = self.parked
+        out[WRAP]["mass"] = round(float(self.m.body_subtreemass[self.wrap]), 4)
         if self.scene:
             out["scene"] = self.scene
         return out
@@ -446,18 +753,20 @@ class LabTask:
         m.light_dir[:] = d / np.linalg.norm(d, axis=1, keepdims=True)
         mat_tint = rng.uniform(0.9, 1.1, (m.nmat, 3))
         m.mat_rgba[:, :3] = np.clip(self.mat_rgba0[:, :3] * mat_tint, 0, 1)
-        m.cam_fovy[:] = self.cam_fovy0 * np.asarray(scene["fov"])
-        m.cam_pos[:] = self.cam_pos0 + rng.normal(0, 0.005, self.cam_pos0.shape)
-        for i in range(m.ncam):
+        m.cam_fovy[self.cams] = self.cam_fovy0 * np.asarray(scene["fov"])
+        m.cam_pos[self.cams] = self.cam_pos0 + rng.normal(0, 0.005, self.cam_pos0.shape)
+        for k, i in enumerate(self.cams):
             axis = rng.normal(size=3)
             dq = np.zeros(4)
             mujoco.mju_axisAngle2Quat(dq, axis / np.linalg.norm(axis), np.radians(rng.normal(0, 1.0)))
             q = np.zeros(4)
-            mujoco.mju_mulQuat(q, self.cam_quat0[i], dq)
+            mujoco.mju_mulQuat(q, self.cam_quat0[k], dq)
             m.cam_quat[i] = q
 
     def success(self, data):
         """Wrapped box centre inside the cardboard box walls, resting low (it may lean on a wall), still."""
+        if self.parked:
+            return False
         R = data.xmat[self.box].reshape(3, 3)
         rel = R.T @ (data.xipos[self.wrap] - data.xpos[self.box])  # box origin = its floor
         inside = np.all(np.abs(rel[:2]) < BOX_INNER_HALF)
@@ -490,7 +799,11 @@ def apply_photometric(spec):
             img = cv2.imread(tex.file, cv2.IMREAD_COLOR)
             out = os.path.join(tempfile.gettempdir(), "g1_lab_tex_cache", name.replace("/", "_") + ".png")
             os.makedirs(os.path.dirname(out), exist_ok=True)
-            cv2.imwrite(out, np.clip(img * gain[::-1], 0, 255).astype(np.uint8))
+            # several processes build the model at once (sweeps): write to a private file, then rename it
+            # into place in one step, so no process ever reads a half-written PNG
+            tmp = f"{out}.{os.getpid()}.png"
+            cv2.imwrite(tmp, np.clip(img * gain[::-1], 0, 255).astype(np.uint8))
+            os.replace(tmp, out)
             tex.file = out
         else:
             for attr in ("rgb1", "rgb2", "markrgb"):

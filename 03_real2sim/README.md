@@ -101,23 +101,94 @@ scripts/run_sim.sh --scene lab --randomize
 | `--rigid-box` | Wrapped box without the spring-loaded sides |
 | `--seed N` | Random seed for `--randomize` |
 | `--head-fovy DEG` | Override the head camera's vertical field of view |
+| `--camera-profile v2\|v1` | Camera sizes and calibration. `v2` (default): the real robot now, head 960x540 at its new angle, wrists 424x240 ([calib/cameras_v2.json](calib/cameras_v2.json)). `v1`: 640x480 each, like every dataset recorded before. |
+| `--background splat\|room\|mix` | What the cameras see behind the robot, desk and boxes: the Gaussian splat in `lab_assets/` (default; without one, the room), the hand-modelled room, or the splat with the room in 15 % of the resets (section 4b) |
+| `--splat-quality light\|full` | 385k splats (about 35 ms per image) or 2.4M (about 110 ms) |
+| `--grip slip\|firm` | Hand-box friction. `slip` (default): friction 0.45-0.9 and box mass x0.8-1.4 per reset, so a poor grip lets the box slide or turn. `firm`: the old grip that never slips. |
 
-These three options come from the add-on. `scripts/run_sim.sh --scene lab --help` lists them.
+These options come from the add-on. `scripts/run_sim.sh --scene lab --help` lists them.
+
+## 4b. The lab360 splat as background (v3)
+
+The camera images show the real lab behind the robot: a Gaussian splat of the room, captured with a 360 camera.
+MuJoCo cannot draw splats, so
+[splat/renderer.py](splat/renderer.py) rasterises them itself on any OpenGL 3.3 GPU (no CUDA needed), and
+[splat/background.py](splat/background.py) puts MuJoCo's robot, desk and boxes in front of it, pixel by pixel.
+
+| Step | Tool | Result |
+|---|---|---|
+| Place the splat in the sim's world | [tools/fit_splat.py](tools/fit_splat.py) | Finds the blue desk top and the cardboard box rim in the splat and maps them onto the sim's: scale 5.44 splat units per metre (not the 10 the lab360 README guessed), yaw -30.2 deg. The cardboard box lands within 7 mm of the sim's. Also cuts the splat's own desk, boxes and robot out. |
+| Fit the cameras to the real V2 recordings | [tools/fit_cameras_v2.py](tools/fit_cameras_v2.py) | Renders the robot at the recorded joint angles over the splat (with its own desk and cardboard box left in) and lines up the image edges with the real frames. Head: pitch 44.9 deg (v1: 52.5), FOV 44.8 deg, 2 cm forward. Wrists: about 11 deg turned (mirrored left/right), FOV 60.5 deg. |
+
+```bash
+python 03_real2sim/tools/fit_splat.py                       # lab_assets/splat/splat_align.json
+python 03_real2sim/tools/real_frames.py datasets/real_v2 --episodes 0 10 --frames 0 150 --out /tmp/v2
+python 03_real2sim/tools/fit_cameras_v2.py --sheet /tmp/cameras_v2.jpg   # calib/cameras_v2.json + a check sheet
+```
+
+### Getting the splat
+
+The splat is a 3D scan of a real room, so it is **not in this repo**. The sim looks for it in `lab_assets/`
+(gitignored), or in the folder `G1_LAB_ASSETS` names ([lab_assets.py](lab_assets.py)):
+
+```
+lab_assets/
+  splat/lab_light.ply        the splat (--splat-quality light, default); lab_full.ply for --splat-quality full
+  splat/splat_align.json     where the splat sits in the sim's world, and what to cut out of it
+  viewer/                    optional: the room for MuJoCo's own viewer window (made from the splat, see below)
+```
+
+- **MobiLab members:** `scripts/get_lab_assets.sh` clones the lab's capture (a private repo) into `lab_assets/`.
+- **Everyone else:** bring your own splat (next section).
+- **No splat at all:** the sim still runs. It prints a warning and the cameras see the hand-modelled room (same as
+  `--background room`); the viewer window shows that room too.
+
+### Bring your own Gaussian splat
+
+Any 3D Gaussian splat of your room works, e.g. trained with nerfstudio's splatfacto or the original 3DGS code.
+
+1. **Export** it as a standard 3DGS `.ply` (binary little-endian, float properties `x y z`, `f_dc_0..2`,
+   `opacity`, `scale_0..2`, `rot_0..3`; only the base colour is used) to `lab_assets/splat/lab_light.ply`.
+   Keep it to a few hundred thousand splats for speed (ours: 385k, about 35 ms per image).
+2. **Align** it with the sim: `lab_assets/splat/splat_align.json` holds `to_world`, a 4x4 matrix from splat
+   coordinates to the sim's world (metres, z up, the robot's pelvis at the origin, x forward), and `crop`, boxes
+   in the sim's world whose splats are removed (the room's own desk, boxes and robot: MuJoCo draws those).
+   If your room has a desk and cardboard box like ours, [tools/fit_splat.py](tools/fit_splat.py) finds them and
+   writes the file (`--ply`, `--seed-xy` for where the desk is); otherwise write it by hand, starting from
+   this example:
+
+   ```json
+   {"to_world": [[1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, 0], [0, 0, 0, 1]],
+    "crop": [{"name": "desk_and_boxes", "center": [0.445, 0.165, 0.6], "half": [0.32, 0.72, 0.58], "yaw": 0.0},
+             {"name": "robot_and_gantry", "center": [-0.1, 0.0, 1.35], "half": [0.42, 0.48, 1.33], "yaw": 0.0}],
+    "light_gain": 1.0}
+   ```
+
+   Check it with `scripts/run_sim.sh --scene lab`: the window "G1 in the lab (Gaussian splat)" shows the robot in
+   front of your splat.
+3. **Viewer room (optional):** `python 03_real2sim/tools/make_lab360_room.py` (and `make_lab360_skybox.py`) render
+   your splat into `lab_assets/viewer/`, so MuJoCo's own window shows your room too.
+
+- Per reset the splat moves by up to 2 cm / 1.5 deg and follows the light randomisation, so the policy does
+  not learn one exact background.
+- The splat shows the room as it was during the capture (a person, chairs, things on the workbench may have
+  moved since). Where it has holes, the hand-modelled room shows through.
 
 ## 5. How close is it
 
 | Aspect | State |
 |---|---|
 | Desk, boxes, robot position | From tape measurements. |
-| Head camera | Pose and field of view fitted to the 52 real episodes. Matches the real frames closely. |
+| Head camera | v2 (default): pose and field of view fitted to the 37 V2 episodes after the head camera was re-mounted (960x540). v1: fitted to the 52 first episodes. |
 | Wrist cameras | Orientation self-calibrated from the real videos, position from the bracket CAD. Hands and objects match; the far background sits a few degrees lower than in the real images (next row). |
 | Robot posture | The real robot hangs on its gantry and leans forward a few degrees. The sim keeps it upright. The head camera calibration absorbs this; the wrist views do not. |
-| Wrapped box | Shape rebuilt from the recordings, texture taken from real head and wrist frames. One fixed look; the real wrap changes shape when squeezed. |
-| Room (workbench, printers, cabinet, foam cubes) | Sizes from photos, positions estimated from the wrist recordings to about 10-20 cm. It is a believable background, not a survey. |
+| Wrapped box | Shape rebuilt from the recordings, texture from photos of the real box (the cardboard showing through on top and bottom is real). The mesh is closed (v2 had a 1.5 mm slit around the bottom edge) and the faces' textures blend at the edges. One fixed look; the real wrap changes shape when squeezed. |
+| Room | The lab360 splat (section 4b), aligned to the desk to under 1 cm. The hand-modelled room (sizes from photos, positions to about 10-20 cm) is the fallback. |
 | Colours and light | Fitted to the recordings, then three values corrected by hand (see `note` in `calib/photometric.json`). |
 | Image noise and sharpness | Matched to the statistics of the real 640x480 streams, per camera. |
 | Gloves | The sim glove is the rubber hand made 7 mm thicker. It looks bulkier than the real knit glove. |
-| Frame rate | On a laptop with an integrated GPU the three cameras render at about 25 fps while recording, so some recorded frames repeat. |
+| Frame rate | Live, the three cameras render at about 25 fps on an integrated GPU, so some frames repeat. The offline recorder (stage 4) renders every frame exactly, however slow the PC. |
+| Grip | `--grip slip`: friction and box mass vary per reset and nothing pins the box in the hands, so a grip on the fingertips can slip as on the real robot. |
 
 ---
 
