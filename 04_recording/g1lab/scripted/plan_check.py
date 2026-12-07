@@ -61,7 +61,7 @@ def main():
             msg = f"FAIL {err}"
         if a.verbose:
             w = scene["wrap"]
-            print(f"{i:3d} far {w['far']:.2f} gap {w['gap']:.3f} yaw {w['yaw']:+5.1f} face {w['face']} flip {w['flip']} "
+            print(f"{i:3d} far {w['far']:.2f} side {w.get('side', w.get('gap', 0)):.3f} yaw {w['yaw']:+5.1f} face {w['face']} flip {w['flip']} "
                   f"desk {scene['desk'][0]:+.3f} {scene['desk'][1]:+.3f} | {msg}", flush=True)
     print(f"plans found for {ok} of {a.scenes} scenes; failures by step: {dict(reasons)}")
     sys.stdout.flush()

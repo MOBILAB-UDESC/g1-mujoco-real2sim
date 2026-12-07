@@ -194,6 +194,47 @@ python 05_training/merge_datasets.py --out datasets/sim_scripted_v2 --repo-id lo
 - `HUB_REPO=<org>/<name>` uploads every finished part to that Hub dataset (under `parts/`), every 10 episodes.
 - The second command prints planned / recorded / attempts per stratum.
 
+### v3: frame-exact offline recording, long episodes
+
+`--offline --root DIR` records without a simulator process: the recorder steps the physics itself and renders
+the three cameras for **every** frame in-process, exactly as the image server publishes them (per-camera size,
+splat background, gain/blur/noise, JPEG). A slow PC records more slowly but never drops or repeats a frame.
+
+Each pick-and-place is first run as a dry run (physics only, no images). Only if it passes the checks is the
+simulator rewound and the same plan run again with rendering and recording. MuJoCo is deterministic, so the
+recorded run is the one that passed.
+
+```bash
+source scripts/env.sh g1lab; export MUJOCO_GL=egl; cd 04_recording
+python -m g1lab.scripted.box_into_box --offline --episodes 5 --root ../datasets/try_v3 --sim-args "--background mix"
+python -m g1lab.scripted.box_into_box --offline --episodes 2 --cycles 3 8 --root ../datasets/try_v3_long
+```
+
+**Long episodes** (`--cycles MIN MAX`): several pick-and-places in one recording. After each one the box rests
+in the cardboard box for 0.5-2 s, is taken away (no box anywhere for 1-3 s), and a new one appears at a new
+place on the desk; the robot waits at its rest pose. A policy trained on this learns to start over by itself.
+
+What changed in the motion (v3, after the first real-robot test):
+
+| Change | Why |
+|---|---|
+| The grip is the most centred one that still reaches (palm centre -3.5..+1.5 cm from the box's middle, falling back to -4.5, -5.5, -6.5, -7.5 cm toward the robot) and the hands are turned in 2-5 deg | On the robot the box was held by the fingertips and slipped. The cardboard box is far from the robot, so unless the box is close it only gets over the rim if it sticks out ahead of the hands: the planner takes the first grip that has a plan. |
+| Slip physics (`lab_scene --grip slip`) and a slip check: the box may move at most 8 cm / 20 deg in the hands (a grip that holds shows about 4.5-5 cm / 8-14 deg, the panels give; a rear grip at low friction swings 20-35 deg or drops the box) | Grips that would slip on the real robot are not in the dataset |
+| The box is carried 7-12 cm above the cardboard rim (v2: 2-4 cm), down to 5 cm when out of reach, then lowered into the opening before the hands open | It was lifted too little to clear the rim reliably |
+| Wider box placement: yaw +-25 deg, from 10 cm next to the cardboard box to the desk's right edge, limited to where [calib/reach_map.json](../03_real2sim/calib/reach_map.json) has plans | More variety; the arms decide what is reachable (`python -m g1lab.scripted.reach_map`) |
+
+**Record the v3 dataset in the background.** [record_offline_parts.sh](record_offline_parts.sh) records the
+schedule in parts, several at a time (`JOBS`), and [../scripts/run_forever.sh](../scripts/run_forever.sh) keeps it
+running: detached from the terminal, restarted after any failure, until every part is done.
+
+```bash
+scripts/run_forever.sh rec_v3 '[ -f datasets/parts_v3/ALL_DONE ]' -- \
+    env EPISODES=120 LONG=40 JOBS=2 04_recording/record_offline_parts.sh datasets/parts_v3
+tail -f logs/rec_v3.log                       # progress
+kill -- -"$(cat logs/rec_v3.pid)"             # stop
+python 05_training/merge_datasets.py --out datasets/sim_scripted_v3 --repo-id local/sim_scripted_v3 datasets/parts_v3/part_*
+```
+
 **Watch recorded episodes again in the simulator.** The replay rebuilds each episode's scene from `scenes.jsonl` and sends the recorded joint targets. The episodes must have the same box size (one part = 5 consecutive episodes); the first command prints the simulator command for them:
 
 ```bash

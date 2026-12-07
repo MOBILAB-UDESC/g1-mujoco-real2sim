@@ -12,6 +12,7 @@ Requires lerobot 0.4.1 (the version unitree_lerobot pins). See g1lab/README.md.
 
 import logging
 import os
+import time
 from pathlib import Path
 
 import numpy as np
@@ -31,7 +32,21 @@ JOINT_NAMES = [
     for joint in ("ShoulderPitch", "ShoulderRoll", "ShoulderYaw", "Elbow", "WristRoll", "WristPitch", "WristYaw")
 ]
 CAMERAS = ["cam_head", "cam_left_wrist", "cam_right_wrist"]
-IMAGE_SHAPE = (480, 640, 3)  # H, W, C
+IMAGE_SHAPE = (480, 640, 3)  # H, W, C of every camera in the v1 datasets (real_waist, sim_scripted_v1/v2)
+# Image size per camera. "v2": the real robot's streams since the head camera was re-mounted
+# (mobilab-udesc/UnitreeG1-CubePickAndPlace-LeRobot-V2): head 960x540, wrists 424x240 (16:9).
+IMAGE_SHAPES = {
+    "v1": {cam: IMAGE_SHAPE for cam in CAMERAS},
+    "v2": {"cam_head": (540, 960, 3), "cam_left_wrist": (240, 424, 3), "cam_right_wrist": (240, 424, 3)},
+}
+DEFAULT_PROFILE = "v2"
+
+
+def image_shapes(profile=None):
+    """{camera: (H, W, 3)} for a profile name ("v1" / "v2"), or a dict passed through."""
+    if isinstance(profile, dict):
+        return {c: tuple(profile[c]) for c in CAMERAS}
+    return IMAGE_SHAPES[profile or DEFAULT_PROFILE]
 
 # The real dataset's file layout settings (lerobot 0.4.1 defaults video files to 500 MB).
 CHUNKS_SIZE = 1000
@@ -43,14 +58,15 @@ ROBOT_TYPE_WAIST = "Unitree_G1_ArmsWaist_3Cam"
 JOINT_NAMES_WAIST = JOINT_NAMES + ["kWaistYaw"]
 
 
-def make_features(joint_names):
+def make_features(joint_names, shapes=None):
+    shapes = image_shapes(shapes)
     return {
         "observation.state": {"dtype": "float32", "shape": (len(joint_names),), "names": [joint_names]},
         "action": {"dtype": "float32", "shape": (len(joint_names),), "names": [joint_names]},
         **{
             f"observation.images.{cam}": {
                 "dtype": "video",
-                "shape": IMAGE_SHAPE,
+                "shape": shapes[cam],
                 "names": ["height", "width", "channel"],
             }
             for cam in CAMERAS
@@ -67,14 +83,16 @@ class LeRobotWriter:
 
     ``state``/``action`` are the 14 arm joint positions (rad) in ``JOINT_NAMES`` order, or with
     ``waist=True`` those plus waist yaw (15, ``JOINT_NAMES_WAIST``, robot_type ``ROBOT_TYPE_WAIST``).
-    Images are RGB uint8 arrays of ``IMAGE_SHAPE``, keyed by ``CAMERAS`` names.
+    Images are RGB uint8 arrays keyed by ``CAMERAS`` names, sized per ``image_shapes(cameras)`` ("v2": head
+    540x960, wrists 240x424; "v1": all 480x640; or a {camera: (H, W, 3)} dict).
     ``save_episode()`` encodes the videos (AV1, a few seconds per episode) and blocks until done.
     """
 
     def __init__(self, root, repo_id: str, task: str, fps: int = 30, image_writer_threads: int = 4 * len(CAMERAS),
-                 waist: bool = False):
+                 waist: bool = False, cameras=None):
         self.joint_names = JOINT_NAMES_WAIST if waist else JOINT_NAMES
-        self.features = FEATURES_WAIST if waist else FEATURES
+        self.shapes = image_shapes(cameras)
+        self.features = make_features(self.joint_names, self.shapes)
         self.robot_type = ROBOT_TYPE_WAIST if waist else ROBOT_TYPE
         self.root = Path(root)
         self.repo_id = repo_id
@@ -137,7 +155,7 @@ class LeRobotWriter:
         self._episode_task = task or self.task
 
     def add_frame(self, state, action, images: dict):
-        """Add one timestep. ``images`` maps each name in ``CAMERAS`` to an RGB uint8 (480, 640, 3) array."""
+        """Add one timestep. ``images`` maps each name in ``CAMERAS`` to an RGB uint8 array of its shape."""
         if self._episode_task is None:
             raise RuntimeError("call start_episode() before add_frame()")
         frame = {
@@ -149,10 +167,24 @@ class LeRobotWriter:
             raise ValueError(f"images must have exactly {CAMERAS}, got {sorted(images)}")
         for cam, img in images.items():
             img = np.asarray(img)
-            if img.dtype != np.uint8 or img.shape != IMAGE_SHAPE:
-                raise ValueError(f"{cam}: need uint8 {IMAGE_SHAPE} RGB, got {img.dtype} {img.shape}")
+            if img.dtype != np.uint8 or img.shape != self.shapes[cam]:
+                raise ValueError(f"{cam}: need uint8 {self.shapes[cam]} RGB, got {img.dtype} {img.shape}")
             frame[f"observation.images.{cam}"] = img
+        self._backpressure()
         self.dataset.add_frame(frame)
+
+    MAX_QUEUED_IMAGES = 90   # ~30 frames x 3 cameras waiting to be written as PNG (about 60 MB at v2 sizes)
+
+    def _backpressure(self):
+        """Wait while the image writer is behind. Its queue is unbounded: a recorder that makes frames faster
+        than the PNGs are written (the offline recorder at low priority) would otherwise grow until it runs
+        out of memory. Live recorders never wait here (they make 90 images in one second)."""
+        w = getattr(self.dataset, "image_writer", None)
+        q = getattr(w, "queue", None)
+        if q is None:
+            return
+        while q.qsize() > self.MAX_QUEUED_IMAGES:
+            time.sleep(0.01)
 
     def save_episode(self) -> int | None:
         """Write the current episode (encodes the videos). Returns its episode index, or None if it was empty."""

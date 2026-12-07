@@ -54,7 +54,7 @@ def test_box_geometry_picks_the_sides_left_and_right_of_the_robot(planning):
     for face in range(4):
         scene = L.sample_scene(np.random.default_rng(face), dict(face=face, flip=face % 2))
         g = B.box_geometry(fake(task, scene))
-        assert abs(g["yaw"] - g["facing"]) <= np.radians(L.SCENE["wrap_yaw"]) + 1e-6
+        assert abs(g["yaw"] - g["facing"]) <= np.radians(max(map(abs, L.SCENE["wrap_yaw"]))) + 1e-6
         hx, hy = task.wrap_half[:2]
         assert (g["across"], g["along"]) == ((hy, hx) if face % 2 == 0 else (hx, hy))
 

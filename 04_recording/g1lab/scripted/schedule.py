@@ -8,9 +8,15 @@ would lean toward whatever is easy (a small box, a box right in front of the rob
 is assigned its strata beforehand, each stratum equally often; the recorder (box_into_box --scenes) keeps
 trying scenes of that stratum until one succeeds.
 
-  per episode   upright / upside down, which side faces the robot, near-far third, gap third,
-                desk nearer / farther half in x and y, light dim / normal / bright
-  per part      the box size (the simulator fixes it at start): scale 1.03-1.10, each axis +-2 %
+  per episode   upright / upside down, which side faces the robot, near-far third, side third (next to the
+                cardboard box .. toward the desk's right edge), desk nearer / farther half in x and y,
+                light dim / normal / bright
+  per part      the box size (the simulator fixes it at start): scale 1.03-1.10, each axis +-2 %;
+                cycles per episode: [1, 1], or for long episodes (--long-episodes) e.g. [3, 8] - the strata
+                then fix the first cycle's scene, later boxes are placed at random
+
+    python -m g1lab.scripted.schedule --episodes 120 --part 5 --long-episodes 40 --long-part 2 --cycles 3 8 \
+        --out datasets/parts_v3/schedule.json
 """
 
 import argparse
@@ -22,21 +28,30 @@ import numpy as np
 FACTORS = {"flip": [0, 1], "face": [0, 1, 2, 3], "cell_x": [0, 1, 2], "cell_y": [0, 1, 2],
            "desk_x": [0, 1], "desk_y": [0, 1], "light": [0, 1, 2]}
 LABELS = {"flip": ["upright", "upside down"], "face": ["side 0", "side 1", "side 2", "side 3"],
-          "cell_x": ["near", "middle", "far"], "cell_y": ["small gap", "medium gap", "large gap"],
+          "cell_x": ["near", "middle", "far"], "cell_y": ["next to the cardboard box", "middle", "toward the right edge"],
           "desk_x": ["desk nearer", "desk farther"], "desk_y": ["desk toward the centre", "desk away from it"],
           "light": ["dim", "normal", "bright"]}
 SCALE = (1.03, 1.10)   # the real box is 5-10 % bigger than the calibrated model (with AXIS: 1.01 to 1.12)
 AXIS = 0.02
 
 
-def make_schedule(episodes=200, part=5, seed=1):
+def make_schedule(episodes=200, part=5, seed=1, long_episodes=0, long_part=2, cycles=(3, 8)):
+    """Single-cycle parts first, then parts of long episodes (long_part episodes each)."""
+    short = make_parts(episodes, part, seed, (1, 1), 0)
+    out = dict(seed=seed, episodes=episodes + long_episodes, parts=short)
+    if long_episodes:
+        out["parts"] += make_parts(long_episodes, long_part, seed + 7, tuple(cycles), len(short))
+    return out
+
+
+def make_parts(episodes, part, seed, cycles, first_index):
     rng = np.random.default_rng(seed)
     columns = {}
     for name, values in FACTORS.items():
         col = (values * (episodes // len(values) + 1))[:episodes]
         rng.shuffle(col)
         columns[name] = col
-    scenes = [dict(seed=1000 + i, flip=columns["flip"][i], face=columns["face"][i],
+    scenes = [dict(seed=1000 + 100 * first_index + i, flip=columns["flip"][i], face=columns["face"][i],
                    cell=[columns["cell_x"][i], columns["cell_y"][i]],
                    desk=[columns["desk_x"][i], columns["desk_y"][i]], light=columns["light"][i])
               for i in range(episodes)]
@@ -46,9 +61,9 @@ def make_schedule(episodes=200, part=5, seed=1):
     parts = []
     for k in range(n):
         scale = base[k] * (1 + rng.uniform(-AXIS, AXIS, 3))
-        parts.append(dict(scale=np.round(scale, 4).tolist(), sim_seed=int(seed * 1000 + k),
-                          scenes=scenes[k * part:(k + 1) * part]))
-    return dict(seed=seed, episodes=episodes, parts=parts)
+        parts.append(dict(scale=np.round(scale, 4).tolist(), sim_seed=int(seed * 1000 + first_index + k),
+                          cycles=list(cycles), scenes=scenes[k * part:(k + 1) * part]))
+    return parts
 
 
 def strata(want):
@@ -82,6 +97,9 @@ def main():
     p.add_argument("--episodes", type=int, default=200)
     p.add_argument("--part", type=int, default=5, help="episodes per part (one simulator run, one box size)")
     p.add_argument("--seed", type=int, default=1)
+    p.add_argument("--long-episodes", type=int, default=0, help="multi-cycle episodes, after the single ones")
+    p.add_argument("--long-part", type=int, default=2, help="long episodes per part")
+    p.add_argument("--cycles", type=int, nargs=2, default=[3, 8], help="cycles per long episode: MIN MAX")
     p.add_argument("--out", help="write the schedule here")
     p.add_argument("--coverage", metavar="ATTEMPTS.jsonl", help="print planned / recorded / attempts per stratum")
     p.add_argument("--schedule", help="with --coverage: the schedule file")
@@ -97,9 +115,9 @@ def main():
                                   for x in attempts if x["verdict"] != "success")
         print("attempts not kept:", dict(why))
         return
-    schedule = make_schedule(a.episodes, a.part, a.seed)
+    schedule = make_schedule(a.episodes, a.part, a.seed, a.long_episodes, a.long_part, a.cycles)
     json.dump(schedule, open(a.out, "w"), indent=1)
-    print(f"{a.out}: {a.episodes} episodes in {len(schedule['parts'])} parts")
+    print(f"{a.out}: {schedule['episodes']} episodes in {len(schedule['parts'])} parts")
 
 
 if __name__ == "__main__":

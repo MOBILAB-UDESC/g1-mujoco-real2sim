@@ -62,11 +62,14 @@ def undecodable_frames(path):
 
 def check_every_frame(root, ds, cams, fps, workers=4):
     """Decode all frames of all cameras; print the episodes that hold a damaged frame. True if all is well."""
+    import multiprocessing
     from concurrent.futures import ProcessPoolExecutor
     ok = True
     files = [f for cam in cams for f in sorted((root / "videos" / cam).rglob("*.mp4"))]
     counts = dict.fromkeys(cams, 0)
-    with ProcessPoolExecutor(workers) as pool:
+    # spawn, not fork: the caller has usually started torch / decoder threads already, and a forked worker can
+    # inherit one of their locks held - it then waits on it forever (seen: validate_parts hung on a futex)
+    with ProcessPoolExecutor(workers, mp_context=multiprocessing.get_context("spawn")) as pool:
         for path, n, bad in pool.map(undecodable_frames, files):
             cam = Path(path).parents[1].name
             counts[cam] += n

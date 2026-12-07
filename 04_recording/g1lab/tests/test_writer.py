@@ -38,7 +38,7 @@ def synth_frame(t: int, ep: int):
 
 
 def write_episodes(root, lengths, ep_offset=0):
-    with LeRobotWriter(root, REPO_ID, TASK) as w:
+    with LeRobotWriter(root, REPO_ID, TASK, cameras="v1") as w:
         for i, n in enumerate(lengths):
             w.start_episode()
             for t in range(n):
@@ -106,7 +106,7 @@ def test_parquet_schema_matches_real(two_episodes):
 def test_append_and_discard(tmp_path):
     root = tmp_path / "ds"
     write_episodes(root, [12])
-    with LeRobotWriter(root, REPO_ID, TASK) as w:
+    with LeRobotWriter(root, REPO_ID, TASK, cameras="v1") as w:
         assert w.num_episodes == 1
         w.start_episode()
         for t in range(5):
@@ -128,7 +128,7 @@ def test_append_and_discard(tmp_path):
 
 
 def test_rejects_bad_input(tmp_path):
-    with LeRobotWriter(tmp_path / "ds", REPO_ID, TASK) as w:
+    with LeRobotWriter(tmp_path / "ds", REPO_ID, TASK, cameras="v1") as w:
         state, action, images = synth_frame(0, 0)
         with pytest.raises(RuntimeError):
             w.add_frame(state, action, images)

@@ -49,6 +49,48 @@ JOINT_NAMES = [
 WAIST_YAW_INDEX = 12      # G1 motor index of the waist yaw joint
 WAIST_YAW_LIMIT = 1.0     # rad; the joint allows ~2.6, keep the policy's range modest
 
+ARM_SDK_WEIGHT_INDEX = 29  # rt/arm_sdk blend weight lives in motor_cmd[29].q
+
+# Message layouts for rt/arm_sdk (motion mode). On the real robot the waist did not follow rt/arm_sdk with
+# xr_teleoperate's layout ("xr"); 05_training/tools/waist_probe.py measures which layout the firmware obeys.
+#   xr       all 29 motors filled: legs + waist kp 300 / kd 3 (weak motors 80 / 3), arms 80 / 3, wrists 40 / 1.5
+#   unitree  Unitree's g1_arm7_sdk example: motors 12-28 only (legs left empty), all at kp 60 / kd 1.5
+#   mid      motors 12-28 only, arms with xr's gains, waist yaw 150 / 2, waist roll / pitch 60 / 1.5
+ARM_SDK_LAYOUTS = ("xr", "unitree", "mid")
+_XR_WEAK = {4, 10, 15, 16, 17, 18, 22, 23, 24, 25}
+_WRISTS = {19, 20, 21, 26, 27, 28}
+
+
+def arm_sdk_gains(layout, motor):
+    """(kp, kd) of G1 motor `motor` in an rt/arm_sdk layout, or None if the layout leaves that entry empty."""
+    arm = (40.0, 1.5) if motor in _WRISTS else (80.0, 3.0)
+    if layout == "xr":
+        if motor >= 15:
+            return arm
+        return (80.0, 3.0) if motor in _XR_WEAK else (300.0, 3.0)
+    if motor < WAIST_YAW_INDEX:
+        return None
+    if layout == "unitree":
+        return (60.0, 1.5)
+    if layout == "mid":
+        if motor >= 15:
+            return arm
+        return (150.0, 2.0) if motor == WAIST_YAW_INDEX else (60.0, 1.5)
+    raise ValueError(f"unknown rt/arm_sdk layout {layout!r}, expected one of {ARM_SDK_LAYOUTS}")
+
+
+def apply_arm_sdk_layout(msg, layout):
+    """Rewrite the kp/kd (and empty the unused entries) of xr_teleoperate's LowCmd for an rt/arm_sdk layout.
+    Arm targets keep being written by the controller thread; the waist target by G1Arms.command_waist."""
+    for i in range(29):
+        g = arm_sdk_gains(layout, i)
+        mc = msg.motor_cmd[i]
+        if g is None:
+            mc.mode, mc.q, mc.dq, mc.kp, mc.kd, mc.tau = 0, 0.0, 0.0, 0.0, 0.0, 0.0
+        else:
+            mc.kp, mc.kd = g
+
+
 _dds_initialized = None
 
 
@@ -83,9 +125,10 @@ def _in_teleop_dir():
 
 class G1Arms:
     def __init__(self, target="sim", iface=None, image_host=None, motion=False, cameras=True,
-                 domain=None, image_port=60000, waist=False):
+                 domain=None, image_port=60000, waist=False, arm_sdk_layout="xr"):
         """domain / image_port override the target defaults (e.g. a second sim started with
-        --domain 3 --port-offset 1000 -> domain=3, image_port=61000)."""
+        --domain 3 --port-offset 1000 -> domain=3, image_port=61000). arm_sdk_layout: the rt/arm_sdk message
+        layout in motion mode (ARM_SDK_LAYOUTS; see 05_training/tools/waist_probe.py)."""
         if target not in TARGETS:
             raise ValueError(f"target must be one of {list(TARGETS)}")
         cfg = dict(TARGETS[target])
@@ -103,6 +146,10 @@ class G1Arms:
         from teleop.robot_control.robot_arm import G1_29_ArmController
 
         self.arm = G1_29_ArmController(motion_mode=motion, simulation_mode=self.sim)
+        self.motion = motion
+        if motion and arm_sdk_layout != "xr":
+            with self.arm.ctrl_lock:
+                apply_arm_sdk_layout(self.arm.msg, arm_sdk_layout)
         # The controller starts streaming zero arm targets; hold the measured pose right away so the
         # arms don't jerk toward zero on connect (on the real robot that is only limited by the 30 rad/s clip).
         self._q_cmd = self.arm.get_current_dual_arm_q().copy()
@@ -227,6 +274,18 @@ class G1Arms:
             with _in_teleop_dir():
                 self._ik = G1_29_ArmIK()
         return self._ik
+
+    def gravity(self, q):
+        """Feed-forward torques (14) that hold the arms against gravity at q - what xr_teleoperate's IK sends with
+        every target (pin.rnea at zero velocity and acceleration, its own reduced G1 model). Without them the
+        arm joints (kp 80, wrists 40) sag a few degrees below the command, more when carrying something."""
+        import pinocchio as pin
+        ik = self._ik_solver()
+        m = ik.reduced_robot.model
+        if getattr(self, "_grav_data", None) is None:
+            self._grav_data = m.createData()
+        q = np.asarray(q, dtype=np.float64).reshape(-1)[:14]
+        return np.asarray(pin.rnea(m, self._grav_data, q, np.zeros(m.nv), np.zeros(m.nv)), dtype=np.float64)
 
     def ik(self, left_T, right_T, seed_q=None, waist=None):
         """4x4 wrist poses (pelvis frame: x fwd, z up) -> arm (q14, tau14), for the torso turned by `waist`

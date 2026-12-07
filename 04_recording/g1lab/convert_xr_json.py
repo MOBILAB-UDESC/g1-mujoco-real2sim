@@ -134,7 +134,7 @@ def main(argv=None):
 
     # Without --task each episode uses its own text.goal; the first one is the fallback.
     default_task = args.task or load_episode_json(episodes[0] / "data.json").get("text", {}).get("goal", "")
-    writer = LeRobotWriter(args.root, args.repo_id, default_task, fps=args.fps)
+    writer = LeRobotWriter(args.root, args.repo_id, default_task, fps=args.fps, cameras="v1")
     total = 0
     try:
         for ep in episodes:
