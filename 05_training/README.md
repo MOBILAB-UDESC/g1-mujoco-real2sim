@@ -251,6 +251,33 @@ Safety built into `run_act.py`, every control tick:
 
 `--motion` with a waist policy was checked in the simulator's emulation of walking mode (3 of 4 episodes successful with the sim-trained policy), not on the real robot. A turned torso shifts the robot's weight: try it with small motions first.
 
+### The waist did not move in walking mode
+
+On the first real test (`--motion=true --waist=true`) the arms followed the policy but **the waist stayed still**; in debug mode it moved. Both modes write the same waist target (`motor_cmd[12].q`); the difference is who obeys it. In debug mode this program owns all motors through `rt/lowcmd`. In walking mode Unitree's controller decides which `rt/arm_sdk` entries it takes, and with xr_teleoperate's message layout (every motor filled in, waist at kp 300) it kept the waist. The simulator's emulation of walking mode always let the waist follow, so it could not show this.
+
+Find out on the robot which message layout the controller accepts. Robot standing in walking mode on the gantry, e-stop in hand:
+
+```bash
+python 05_training/tools/waist_probe.py --iface <robot network interface> --log /tmp/waist_probe.csv
+```
+
+It swings the waist ±0.15 rad slowly with each layout and prints, per layout, how much of the swing the waist followed (`gain`, 1 = all of it), plus the controller's mode and FSM id. Then run the policy with the layout that follows:
+
+| `--arm-sdk-layout` | `rt/arm_sdk` message |
+|---|---|
+| `xr` (default) | xr_teleoperate's: all 29 motors filled, legs and waist at kp 300 / kd 3 |
+| `unitree` | Unitree's own arm example: only motors 12-28 (waist + arms), all at kp 60 / kd 1.5, legs empty |
+| `mid` | motors 12-28 only, arms with xr_teleoperate's gains, waist yaw kp 150 / kd 2 |
+
+```bash
+python 05_training/run_act.py --policy-path ... --target real --motion --arm-sdk-layout unitree
+```
+
+- `run_act.py --motion` prints a warning when the measured waist stays more than 0.15 rad from its command for 1 s.
+- If no layout follows, the firmware keeps the waist in that mode: use debug mode, or ask for another approach (turning the whole body with the walking controller instead).
+- To see what a runner does when the waist is held, start the simulator with `--motion-waist hold`.
+- `eval_g1.py` (our fork, section 7) still sends the `xr` layout; port the chosen layout there once the probe has shown which one works.
+
 ## 7. Why this repo has its own runner
 
 Unitree's `unitree_lerobot` ships `eval_g1.py` for this job. We do not use it because, at the time of writing:

@@ -28,8 +28,7 @@ Safety (every tick, in this order; counters are printed per episode):
   * joint limits (URDF arm limits, waist +-1.0 rad), non-finite actions -> hold;
   * lead clamp: |command - measured| <= --max-lead rad (no large tracking errors -> no torque spikes);
   * velocity limit: |command change| <= --max-vel rad/s (per 1/30 s tick);
-    defaults 1.0 rad/s and 0.25 rad. The scripted sim demonstrations reach 2.1 rad/s, so a policy trained
-    on them runs slower than its plan with the defaults; --max-vel 2.5 --max-lead 0.9 lifts that in sim;
+    defaults 1.0 rad/s and 0.25 rad. The scripted sim demonstrations stay under 0.85 rad/s (v2 and later);
   * --max-seconds per episode; Ctrl-C stops the policy and HOLDS the current measured pose until a second
     Ctrl-C (then exit). After a normal end, --end start moves slowly back to the start pose, --end hold holds.
     SIGTERM / SIGHUP (a dropped SSH connection) exit at once. With --motion every exit first returns to the
@@ -56,7 +55,7 @@ for p in (os.path.join(REPO, "04_recording"), HERE):
         sys.path.insert(0, p)
 
 from g1lab.remote_vla import load_joint_limits, wait_sim_reset  # noqa: E402
-from g1lab.robot_io import WAIST_YAW_LIMIT  # noqa: E402
+from g1lab.robot_io import ARM_SDK_LAYOUTS, WAIST_YAW_LIMIT  # noqa: E402
 
 CONTROL_HZ = 30.0
 DEFAULT_TASK = "put the wrapped box inside the cardboard box"
@@ -154,6 +153,36 @@ def constant_state_joints(preprocessor, tol=1e-6):
     return []
 
 
+def compat_checkpoint(path):
+    """path, or a temporary copy of it whose config.json drops the fields this lerobot does not know.
+
+    A checkpoint from a newer lerobot (e.g. 0.7 on the cluster) has config fields that 0.4.1 refuses (dtype,
+    use_peft, pretrained_revision, optimizer_fused). They do not change the network, so they are dropped; the other
+    files are symlinked. Prints what was dropped.
+    """
+    import dataclasses
+    import json
+    import tempfile
+
+    from lerobot.configs.policies import PreTrainedConfig
+
+    with open(os.path.join(path, "config.json")) as f:
+        raw = json.load(f)
+    known = {f.name for f in dataclasses.fields(PreTrainedConfig.get_choice_class(raw["type"]))}
+    extra = sorted(k for k in raw if k != "type" and k not in known)
+    if not extra:
+        return path
+    print(f"[act] checkpoint from a newer lerobot: ignoring config fields {extra}", flush=True)
+    out = tempfile.mkdtemp(prefix="act_compat_")
+    src = os.path.abspath(path)
+    for name in os.listdir(src):
+        if name != "config.json":
+            os.symlink(os.path.join(src, name), os.path.join(out, name))
+    with open(os.path.join(out, "config.json"), "w") as f:
+        json.dump({k: v for k, v in raw.items() if k not in extra}, f, indent=4)
+    return out
+
+
 class LeRobotPolicy:
     """policy(state, images) -> action (np), using the checkpoint's own processors (normalization stats)."""
 
@@ -166,6 +195,7 @@ class LeRobotPolicy:
 
         self.torch = torch
         self.device = torch.device(device)
+        path = compat_checkpoint(path)
         cfg = PreTrainedConfig.from_pretrained(path)
         cfg.device = device
         cfg.pretrained_path = path
@@ -180,6 +210,7 @@ class LeRobotPolicy:
         self.image_shapes = {c: tuple(cfg.input_features[IMAGE_PREFIX + c].shape) for c in self.cams}  # (C, H, W)
         self.task = task
         self.constant_joints = constant_state_joints(self.pre)
+        self._size_warned = set()
 
     @property
     def stats_warning(self):
@@ -200,6 +231,12 @@ class LeRobotPolicy:
             img = images[c]
             _, h, w = self.image_shapes[c]
             if img.shape[:2] != (h, w):
+                if c not in self._size_warned:
+                    self._size_warned.add(c)
+                    print(f"[act] WARNING: {c} arrives {img.shape[1]}x{img.shape[0]}, the policy was trained on {w}x{h}: "
+                          f"resizing, but a different aspect also means another field of view. In sim start the camera "
+                          f"profile the training data had (scripts/run_sim.sh --scene lab --camera-profile v1 for "
+                          f"640x480 data, v2 for 960x540 head + 424x240 wrists).", flush=True)
                 import cv2
                 img = cv2.resize(img, (w, h), interpolation=cv2.INTER_AREA)
             obs[IMAGE_PREFIX + c] = np.ascontiguousarray(img)
@@ -276,8 +313,14 @@ class Runner:
 
     def __init__(self, robot, policy, n_joints, gate, cams, hz=CONTROL_HZ, send=True, writer=None,
                  drive_waist=True, ramp_time=2.0, ramp_vel=0.5, min_success_steps=15, log=print,
-                 sleep=time.sleep, clock=time.perf_counter):
+                 sleep=time.sleep, clock=time.perf_counter, waist_watch=False, gravity=False):
         self.robot, self.policy, self.n, self.gate, self.hz = robot, policy, n_joints, gate, hz
+        # send the gravity feed-forward torques with every target, like xr_teleoperate (robot.gravity)
+        self.gravity = gravity and hasattr(robot, "gravity")
+        # --motion: warn when the measured waist stops following its command (on the real robot Unitree's
+        # walking controller kept the waist with the original rt/arm_sdk layout)
+        self.waist_watch = waist_watch and n_joints == 15
+        self.waist_lag_ticks = 0
         self.send, self.writer, self.drive_waist = send, writer, drive_waist
         self.ramp_time, self.ramp_vel, self.min_success_steps = ramp_time, ramp_vel, min_success_steps
         self.images = ImageHold(cams)
@@ -293,7 +336,11 @@ class Runner:
         if not self.send:
             return
         q = np.asarray(q, float)
-        self.robot.command(q if (self.n == 14 or self.drive_waist) else q[:14])
+        q = q if (self.n == 14 or self.drive_waist) else q[:14]
+        if self.gravity:
+            self.robot.command(q, self.robot.gravity(q[:14]))
+        else:
+            self.robot.command(q)
         self.commands += 1
 
     def _observe(self, timeout=5.0):
@@ -359,6 +406,13 @@ class Runner:
             st["infer_ms"].append((self.clock() - t0) * 1e3)
             cmd = self.gate(target, prev, state)
             self._command(cmd)
+            if self.waist_watch and self.send:
+                self.waist_lag_ticks = self.waist_lag_ticks + 1 if abs(prev[14] - state[14]) > WAIST_WATCH_RAD else 0
+                if self.waist_lag_ticks == int(self.hz):
+                    self.log(f"[act] WARNING: the waist has stayed more than {WAIST_WATCH_RAD} rad from its command "
+                             f"for 1 s (command {prev[14]:+.3f}, measured {state[14]:+.3f}): the robot's controller is "
+                             f"not following rt/arm_sdk for the waist. Try --arm-sdk-layout unitree, or run "
+                             f"05_training/tools/waist_probe.py")
             if self.writer is not None:
                 self.writer.add_frame(state, cmd.astype(np.float32), images)
             prev = cmd if self.send else np.asarray(state, float)
@@ -393,6 +447,7 @@ class Runner:
 
 
 ARM_SDK_WEIGHT_INDEX = 29  # xr_teleoperate puts the rt/arm_sdk blend weight in motor_cmd[29].q
+WAIST_WATCH_RAD = 0.15
 
 
 def release_arm_sdk(robot, seconds=2.0, hz=CONTROL_HZ, sleep=time.sleep):
@@ -426,6 +481,9 @@ def parse_args(argv=None):
     p.add_argument("--motion", action="store_true",
                    help="robot in Unitree's walking mode (it balances the legs): drive the arms, and the waist "
                         "of a 15-joint policy, via rt/arm_sdk")
+    p.add_argument("--arm-sdk-layout", choices=ARM_SDK_LAYOUTS, default="xr",
+                   help="--motion: rt/arm_sdk message layout (xr = xr_teleoperate's, unitree = Unitree's arm example; "
+                        "measure which one turns the waist with 05_training/tools/waist_probe.py)")
     p.add_argument("--device", default="cpu")
     p.add_argument("--n-action-steps", type=int, default=None, help="re-plan every K steps (default: checkpoint's)")
     p.add_argument("--episodes", type=int, default=1)
@@ -436,6 +494,9 @@ def parse_args(argv=None):
     p.add_argument("--threads", type=int, default=4, help="PyTorch CPU threads for inference")
     p.add_argument("--max-vel", type=float, default=1.0, help="rad/s per joint (command change limit)")
     p.add_argument("--max-lead", type=float, default=0.25, help="rad, max |command - measured| per joint")
+    p.add_argument("--no-gravity", action="store_true",
+                   help="send joint targets only, without the gravity feed-forward torques xr_teleoperate sends "
+                        "(the arms then sag a few degrees below their targets)")
     p.add_argument("--ramp-time", type=float, default=2.0, help="min s for the start ramp / --end start move")
     p.add_argument("--ramp-vel", type=float, default=0.4, help="peak rad/s of the start ramp")
     p.add_argument("--end", choices=["start", "hold"], default="start",
@@ -475,7 +536,7 @@ def main(argv=None):
     else:
         from g1lab.robot_io import G1Arms
         robot = G1Arms(a.target, iface=a.iface, image_host=a.image_host, motion=a.motion, domain=a.domain,
-                       image_port=a.image_port, waist=(n == 15))
+                       image_port=a.image_port, waist=(n == 15), arm_sdk_layout=a.arm_sdk_layout)
     writer = None
     if a.record:
         from g1lab.lerobot_writer import LeRobotWriter
@@ -483,8 +544,8 @@ def main(argv=None):
                                a.task, waist=(n == 15))
     gate = SafetyGate(*joint_limits(n), max_vel=a.max_vel, max_lead=a.max_lead)
     actor = AsyncChunks(policy.chunk) if a.replan == "async" else policy
-    runner = Runner(robot, actor, n, gate, policy.cams, send=not a.dry_run, writer=writer,
-                    drive_waist=drive_waist, ramp_time=a.ramp_time, ramp_vel=a.ramp_vel)
+    runner = Runner(robot, actor, n, gate, policy.cams, send=not a.dry_run, writer=writer, gravity=not a.no_gravity,
+                    drive_waist=drive_waist, ramp_time=a.ramp_time, ramp_vel=a.ramp_vel, waist_watch=a.motion)
 
     def on_sigint(sig, frame):
         if runner.stop:
@@ -517,7 +578,7 @@ def main(argv=None):
                 print("[act] holding pose (Ctrl+C to exit)", flush=True)
                 runner.stop = False
                 while True:  # keep streaming the hold target; exit on the next Ctrl+C
-                    robot.command(q if (n == 14 or drive_waist) else q[:14])
+                    runner._command(q)
                     time.sleep(0.1)
             else:
                 print("[act] moving back to the start pose", flush=True)

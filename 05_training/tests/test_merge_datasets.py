@@ -46,7 +46,7 @@ def test_real_merge(tmp_path):
     from g1lab.lerobot_writer import CAMERAS, IMAGE_SHAPE, LeRobotWriter
 
     def make(name, task, eps, offset):
-        with LeRobotWriter(tmp_path / name, f"local/{name}", task, waist=True) as w:
+        with LeRobotWriter(tmp_path / name, f"local/{name}", task, waist=True, cameras="v1") as w:
             for e in range(eps):
                 w.start_episode()
                 for t in range(4):
